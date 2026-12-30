@@ -1541,23 +1541,28 @@ def append_regular_jsonl(path: str, obj: Dict[str, Any], base_dir: Optional[str]
             raise
 
 
-def write_ops_atomic(path: str, data: str, base_dir: Optional[str] = None) -> None:
-    abs_path = os.path.abspath(path)
-    filename = os.path.basename(abs_path)
-    parent = os.path.dirname(abs_path)
-    if base_dir is not None:
-        abs_base = os.path.abspath(base_dir)
-        rel_dir = os.path.relpath(parent, abs_base)
-        if rel_dir.startswith(".."):
-            raise OSError(f"{abs_path} escapes base_dir {abs_base}")
-        rel_parts = [] if rel_dir == "." else rel_dir.split(os.sep)
-        dir_ctx = open_ops_dir_nofollow(abs_base, rel_parts)
-    else:
-        dir_ctx = open_ops_dir_nofollow(parent, [])
+@contextlib.contextmanager
+def _mirror_tick_lock(base_dir: str, dot: str):
+    """Match dots.py's dot_lock while retaining the mirror's bounded wait."""
+    with open_ops_dir_nofollow(base_dir, ("live", dot)) as live_fd:
+        fd = fs.open(".tick.lock", os.O_CREAT | os.O_RDWR, 0o600, dir_fd=live_fd) if WINDOWS else live_fd
+        try:
+            _flock_nb_with_retry(fd)
+            yield
+        finally:
+            if WINDOWS:
+                os.close(fd)
 
+
+@contextlib.contextmanager
+def _stage_ops_memory(base_dir: str, dot: str, agent_id: str, data: str):
+    """Check and stage memory before appending a live line, then publish it on success."""
+    parent = os.path.join(base_dir, "memory", dot)
+    filename = f"{agent_id}.json"
+    abs_path = os.path.join(parent, filename)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     tmp_name = f".{filename}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
-    with dir_ctx as dir_fd:
+    with open_ops_dir_nofollow(base_dir, ("memory", dot)) as dir_fd:
         _check_mirror_spelling(parent)
         try:
             st = fs.lstat(filename, dir_fd=dir_fd)
@@ -1582,6 +1587,7 @@ def write_ops_atomic(path: str, data: str, base_dir: Optional[str] = None) -> No
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
+            yield
             try:
                 st = fs.lstat(filename, dir_fd=dir_fd)
                 _check_mirror_spelling(abs_path)
@@ -2637,7 +2643,6 @@ class OpsMirror:
         except ValueError as exc:
             return f"mirror_step skipped: {exc}"
         live_path = os.path.join(self.ops_base, "live", dot, f"{agent_id}.jsonl")
-        mem_path = os.path.join(self.ops_base, "memory", dot, f"{agent_id}.json")
         ts_iso = step_data["t"]
         live_line = {
             "t": ts_iso,
@@ -2672,8 +2677,9 @@ class OpsMirror:
             "blockers": redacted_blockers,
         }
         try:
-            append_regular_jsonl(live_path, live_line, base_dir=self.ops_base)
-            write_ops_atomic(mem_path, json.dumps(mem_doc, ensure_ascii=False, indent=1) + "\n", base_dir=self.ops_base)
+            data = json.dumps(mem_doc, ensure_ascii=False, indent=1) + "\n"
+            with _mirror_tick_lock(self.ops_base, dot), _stage_ops_memory(self.ops_base, dot, agent_id, data):
+                append_regular_jsonl(live_path, live_line, base_dir=self.ops_base)
             return None
         except OSError as exc:
             return f"mirror_step: {self._scrub(str(exc))}"
@@ -9845,7 +9851,7 @@ class _HubThreads(socketserver.ThreadingMixIn):
         super().server_bind()
 
 
-class SubdotsHTTPServer(_HubThreads, http.server.HTTPServer):
+class SubdotsHTTPServer(_HubThreads, socketserver.TCPServer):
     daemon_threads = True
     allow_reuse_address = not WINDOWS
 
@@ -9855,6 +9861,8 @@ class SubdotsHTTPServer(_HubThreads, http.server.HTTPServer):
         self.stop_cb = stop_cb
         self._conn_sem = threading.BoundedSemaphore(64)
         super().__init__(server_address, SubdotsHTTPHandler)
+        # The hub binds a numeric loopback address. HTTPServer would wait for reverse DNS at each start.
+        self.server_name, self.server_port = self.server_address[:2]
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         return

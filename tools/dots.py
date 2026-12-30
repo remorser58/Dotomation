@@ -2853,10 +2853,10 @@ def board_rows(dots):
             flags = []
             if not last:
                 flags.append("NO-LIVE")
-                lt = legacy_t(live_path) if os.path.exists(live_path) else None
-                # live-status: an agent with no v1 line is checked as stalled; only a recent legacy line holds that off.
-                if os.path.exists(live_path) and (lt is None or age_min(lt.isoformat()) > STALL_MIN):
-                    flags.append("STALLED")
+                if agent in live_names:
+                    lt = legacy_t(live_path)
+                    if lt is None or age_min(lt.isoformat()) > STALL_MIN:
+                        flags.append("STALLED")
             elif last["state"] == "blocked":
                 flags.append("BLOCKED")
             elif last["state"] in ("start", "step") and age is not None:
@@ -5704,60 +5704,69 @@ def _loop_emit_event(dot, track, kind, payload):
     append_line(_loop_events_path(dot, track), {"v": 1, "t": now(), "dot": dot, "track": track, "event": kind, "payload": payload})
 
 
-def _loop_sync_live(dot, agent, state, task, note, evidence, goal, doing, next_step, contract, blocker_text=None):
+@contextlib.contextmanager
+def _loop_live_files(dot, agent, no_live):
+    """Hold the tick lock from the spelling check through the loop transition and live writes."""
     live_dir = os.path.join(BASE, "live", dot)
-    if not os.path.isdir(live_dir):
+    if no_live or not os.path.isdir(live_dir):
+        yield None
         return
     with dot_lock(live_dir):
-        live_path, mem_path = _agent_files(dot, agent)
-        mem_dir = os.path.dirname(mem_path)
-        prev_line = (v1_lines(live_path) or [None])[-1] or {}
-        prev_mem = load_json(mem_path) or {}
-        ts = now()
-        role_raw = contract.get("role") or prev_line.get("role") or "worker"
-        model_raw = contract.get("model") or prev_line.get("model") or "requested gpt-6.3-astra persistent; runtime does not display effective"
-        proj_raw = contract.get("project") or prev_line.get("project") or "default"
-        host_raw = contract.get("host") or prev_line.get("host") or socket.gethostname()
-        line = {
-            "t": ts,
-            "agent": agent,
-            "role": _clean_oneline(role_raw)[:200] or "worker",
-            "model": _clean_oneline(model_raw)[:200] or "requested",
-            "project": proj_raw if isinstance(proj_raw, str) and TOKEN.fullmatch(proj_raw) else "default",
-            "task": text("task", _clean_oneline(task))[:MAX_TEXT],
-            "state": state,
-            "host": _clean_oneline(host_raw)[:128] or "local",
-            "note": text("note", _clean_oneline(note))[:MAX_TEXT],
-            "evidence": text("evidence", _clean_oneline(evidence))[:MAX_TEXT],
-        }
-        same_task = prev_mem.get("task") == line["task"] and prev_mem.get("agent") == agent
-        prior = prev_mem.get("decisions") if same_task else None
-        decisions = [d for d in prior if isinstance(d, dict) and set(d) == {"t", "text"}
-                     and rfc_time(d["t"]) is not None and one_line(d["text"], MAX_ITEM)
-                     ] if isinstance(prior, list) else []
-        blockers = [] if state == "done" or not same_task else [b for b in str_list(prev_mem.get("blockers")) if one_line(b, MAX_ITEM)]
-        if state == "blocked" and blocker_text:
-            bclean = _clean_oneline(blocker_text)[:MAX_ITEM]
-            if bclean and bclean not in blockers:
-                blockers = (blockers + [bclean])[-MAX_BLOCKERS:]
-        mem = {
-            "v": 1,
-            "t": ts,
-            "dot": dot,
-            "agent": agent,
-            "project": line["project"],
-            "task": line["task"],
-            "state": state,
-            "host": line["host"],
-            "goal": _clean_oneline(goal or "-")[:MAX_TEXT] or "-",
-            "doing": _clean_oneline(doing or "-")[:MAX_TEXT] or "-",
-            "next": _clean_oneline(next_step or "-")[:MAX_TEXT] or "-",
-            "decisions": decisions[-MAX_DECISIONS:],
-            "blockers": blockers,
-        }
-        ensure_dir(mem_dir)
-        append_line(live_path, line)
-        write_atomic(mem_path, json.dumps(mem, ensure_ascii=False, indent=1) + "\n")
+        yield _agent_files(dot, agent)
+
+
+def _loop_sync_live(files, dot, agent, state, task, note, evidence, goal, doing, next_step, contract, blocker_text=None):
+    if files is None:
+        return
+    live_path, mem_path = files
+    mem_dir = os.path.dirname(mem_path)
+    prev_line = (v1_lines(live_path) or [None])[-1] or {}
+    prev_mem = load_json(mem_path) or {}
+    ts = now()
+    role_raw = contract.get("role") or prev_line.get("role") or "worker"
+    model_raw = contract.get("model") or prev_line.get("model") or "requested gpt-6.3-astra persistent; runtime does not display effective"
+    proj_raw = contract.get("project") or prev_line.get("project") or "default"
+    host_raw = contract.get("host") or prev_line.get("host") or socket.gethostname()
+    line = {
+        "t": ts,
+        "agent": agent,
+        "role": _clean_oneline(role_raw)[:200] or "worker",
+        "model": _clean_oneline(model_raw)[:200] or "requested",
+        "project": proj_raw if isinstance(proj_raw, str) and TOKEN.fullmatch(proj_raw) else "default",
+        "task": text("task", _clean_oneline(task))[:MAX_TEXT],
+        "state": state,
+        "host": _clean_oneline(host_raw)[:128] or "local",
+        "note": text("note", _clean_oneline(note))[:MAX_TEXT],
+        "evidence": text("evidence", _clean_oneline(evidence))[:MAX_TEXT],
+    }
+    same_task = prev_mem.get("task") == line["task"] and prev_mem.get("agent") == agent
+    prior = prev_mem.get("decisions") if same_task else None
+    decisions = [d for d in prior if isinstance(d, dict) and set(d) == {"t", "text"}
+                 and rfc_time(d["t"]) is not None and one_line(d["text"], MAX_ITEM)
+                 ] if isinstance(prior, list) else []
+    blockers = [] if state == "done" or not same_task else [b for b in str_list(prev_mem.get("blockers")) if one_line(b, MAX_ITEM)]
+    if state == "blocked" and blocker_text:
+        bclean = _clean_oneline(blocker_text)[:MAX_ITEM]
+        if bclean and bclean not in blockers:
+            blockers = (blockers + [bclean])[-MAX_BLOCKERS:]
+    mem = {
+        "v": 1,
+        "t": ts,
+        "dot": dot,
+        "agent": agent,
+        "project": line["project"],
+        "task": line["task"],
+        "state": state,
+        "host": line["host"],
+        "goal": _clean_oneline(goal or "-")[:MAX_TEXT] or "-",
+        "doing": _clean_oneline(doing or "-")[:MAX_TEXT] or "-",
+        "next": _clean_oneline(next_step or "-")[:MAX_TEXT] or "-",
+        "decisions": decisions[-MAX_DECISIONS:],
+        "blockers": blockers,
+    }
+    ensure_dir(mem_dir)
+    append_line(live_path, line)
+    write_atomic(mem_path, json.dumps(mem, ensure_ascii=False, indent=1) + "\n")
 
 
 def _loop_print_goal_header(contract, st):
@@ -5957,11 +5966,10 @@ def loop_enqueue(a):
     return 0
 
 
-def _loop_try_claim_once(dot, track, agent, contract):
-    """Attempt under dot_lock to inspect/claim queue item; returns (code, lines, sync_args, contract, st, show_full_profile)."""
+def _loop_try_claim_once(dot, track, agent, contract, no_live):
+    """Inspect the queue and publish any successful claim before releasing the locks."""
     loops_dir = _loop_dir(dot)
     lines = []
-    sync_args = None
     bundle = _loop_contract_astra_bundle(contract)
     with dot_lock(loops_dir):
         st = _loop_load_state(dot, track)
@@ -5969,7 +5977,7 @@ def _loop_try_claim_once(dot, track, agent, contract):
         if st["paused"]:
             pr_s = _clean_oneline(_redact_text(st["pause_reason"] or "paused_by_owner")) or "paused_by_owner"
             lines.append(f"LOOP_PAUSED dot={dot} track={track} reason={pr_s}")
-            return 4, lines, None, contract, st, False
+            return 4, lines, st, False
         active = st.get("active")
         if isinstance(active, dict):
             if show_full:
@@ -5979,23 +5987,25 @@ def _loop_try_claim_once(dot, track, agent, contract):
             atitle_s = _clean_oneline(_redact_text(str(active.get("title") or "")))
             lines.append(f"LOOP_ACTIVE_ENFORCED {aid_s} dot={dot} track={track} title={json.dumps(atitle_s, ensure_ascii=False)}")
             lines.append("  Finish or explicitly block this active item before claiming or starting another.")
-            return 0, lines, None, contract, st, show_full
+            return 0, lines, st, show_full
         if st["queue"]:
-            item = st["queue"].pop(0)
-            item["claimed_by"] = agent
-            item["claimed_at"] = now()
-            st["active"] = item
-            st["last_activity_at"] = item["claimed_at"]
-            st["last_agent"] = agent
-            st["agent_profile_seen"][agent] = bundle["sha256"]
-            _loop_save_state(dot, track, st)
-            _loop_emit_event(dot, track, "claim", {"item_id": item["id"], "agent": agent, "title": item.get("title", "")})
-            ctitle_s = _clean_oneline(_redact_text(str(item.get("title") or "")))
-            cprio = _safe_int(item.get("priority"), 5)
-            lines.append(f"LOOP_CLAIMED {item['id']} dot={dot} track={track} priority={cprio} title={json.dumps(ctitle_s, ensure_ascii=False)}")
-            sync_args = ("start", item["id"], f"Claimed {track} item: {ctitle_s}", f"loop:{track}/{item['id']}",
-                         contract.get("objective") or ctitle_s, ctitle_s, f"Complete or progress {item['id']}")
-            return 0, lines, sync_args, contract, st, show_full
+            with _loop_live_files(dot, agent, no_live) as files:
+                item = st["queue"].pop(0)
+                item["claimed_by"] = agent
+                item["claimed_at"] = now()
+                st["active"] = item
+                st["last_activity_at"] = item["claimed_at"]
+                st["last_agent"] = agent
+                st["agent_profile_seen"][agent] = bundle["sha256"]
+                _loop_save_state(dot, track, st)
+                _loop_emit_event(dot, track, "claim", {"item_id": item["id"], "agent": agent, "title": item.get("title", "")})
+                ctitle_s = _clean_oneline(_redact_text(str(item.get("title") or "")))
+                cprio = _safe_int(item.get("priority"), 5)
+                lines.append(f"LOOP_CLAIMED {item['id']} dot={dot} track={track} priority={cprio} title={json.dumps(ctitle_s, ensure_ascii=False)}")
+                _loop_sync_live(files, dot, agent, "start", item["id"], f"Claimed {track} item: {ctitle_s}",
+                                f"loop:{track}/{item['id']}", contract.get("objective") or ctitle_s, ctitle_s,
+                                f"Complete or progress {item['id']}", contract)
+                return 0, lines, st, show_full
         max_items = _safe_int(contract.get("max_items"), 0, 0)
         if contract.get("continuous") and not st.get("goal_complete"):
             if max_items > 0 and len(st["done"]) >= max_items:
@@ -6003,18 +6013,18 @@ def _loop_try_claim_once(dot, track, agent, contract):
                 _loop_save_state(dot, track, st)
                 _loop_emit_event(dot, track, "goal_complete", {"reason": "max_items_reached", "done": len(st["done"])})
                 lines.append(f"LOOP_GOAL_COMPLETE dot={dot} track={track} done={len(st['done'])} reason=max_items_reached")
-                return 0, lines, None, contract, st, False
+                return 0, lines, st, False
             max_blocks = _safe_int(contract.get("max_consecutive_blocks"), 3, 1)
             if st["consecutive_blocks"] >= max_blocks:
                 lines.append(f"LOOP_CIRCUIT_OPEN dot={dot} track={track} consecutive_blocks={st['consecutive_blocks']} (review blocked items before seeding more)")
-                return 5, lines, None, contract, st, False
+                return 5, lines, st, False
             if show_full:
                 st["agent_profile_seen"][agent] = bundle["sha256"]
                 _loop_save_state(dot, track, st)
             lines.append(f"LOOP_SEED_REQUIRED dot={dot} track={track} done={len(st['done'])} blocked={len(st['blocked'])}")
-            return 10, lines, None, contract, st, show_full
+            return 10, lines, st, show_full
         lines.append(f"LOOP_EMPTY dot={dot} track={track} done={len(st['done'])} blocked={len(st['blocked'])}")
-        return 3, lines, None, contract, st, False
+        return 3, lines, st, False
 
 
 def loop_claim(a):
@@ -6029,7 +6039,7 @@ def loop_claim(a):
     if wait_s < 0 or wait_s > LISTEN_MAX_S:
         die(f"--wait must be between 0 and {LISTEN_MAX_S} seconds")
 
-    def _emit_claim_outcome(code, lines, sync_args, st_obj, show_full_profile):
+    def _emit_claim_outcome(code, lines, st_obj, show_full_profile):
         for ln in lines:
             print(ln, flush=True)
         script = os.path.abspath(__file__)
@@ -6074,13 +6084,11 @@ def loop_claim(a):
             )
             print(f"  seed_now: {seed}", flush=True)
             code = 0
-        if sync_args and not a.no_live:
-            _loop_sync_live(dot, agent, *sync_args, contract)
         return code
 
-    code, lines, sync_args, contract, st_obj, show_full_profile = _loop_try_claim_once(dot, track, agent, contract)
+    code, lines, st_obj, show_full_profile = _loop_try_claim_once(dot, track, agent, contract, a.no_live)
     if code != 3 or wait_s == 0:
-        return _emit_claim_outcome(code, lines, sync_args, st_obj, show_full_profile)
+        return _emit_claim_outcome(code, lines, st_obj, show_full_profile)
 
     # Waiting on empty upstream queue (--wait SECONDS)
     previous = {s: signal.getsignal(s) for s in SIGNALS}
@@ -6090,9 +6098,9 @@ def loop_claim(a):
     try:
         while time.monotonic() < deadline:
             time.sleep(min(POLL_S, max(0.05, deadline - time.monotonic())))
-            code, lines, sync_args, contract, st_obj, show_full_profile = _loop_try_claim_once(dot, track, agent, contract)
+            code, lines, st_obj, show_full_profile = _loop_try_claim_once(dot, track, agent, contract, a.no_live)
             if code != 3:
-                return _emit_claim_outcome(code, lines, sync_args, st_obj, show_full_profile)
+                return _emit_claim_outcome(code, lines, st_obj, show_full_profile)
     finally:
         for s, handler in previous.items():
             signal.signal(s, handler)
@@ -6138,7 +6146,7 @@ def loop_progress(a):
     findings = [text("finding", f, MAX_ITEM) for f in a.finding]
     loops_dir = _loop_dir(dot)
     contract, _, _ = _loop_load_contract(dot, track, getattr(a, "contract", None), getattr(a, "contract_sha256", None))
-    with dot_lock(loops_dir):
+    with dot_lock(loops_dir), _loop_live_files(dot, agent, a.no_live) as files:
         st = _loop_load_state(dot, track)
         ack_events = []
         _loop_enforce_astra_ack_locked(dot, track, agent, contract, st, getattr(a, "profile_sha", None), pending_events=ack_events)
@@ -6160,8 +6168,7 @@ def loop_progress(a):
         _loop_emit_event(dot, track, "progress", {"item_id": item_id, "agent": agent, "note": note, "evidence": evidence, "steps": len(prog)})
         steps = len(prog)
         title = active.get("title") or item_id
-    if not a.no_live:
-        _loop_sync_live(dot, agent, "step", item_id, note, evidence,
+        _loop_sync_live(files, dot, agent, "step", item_id, note, evidence,
                         contract.get("objective") or title, note, f"Finish {item_id}", contract)
     print(f"LOOP_PROGRESS {item_id} dot={dot} track={track} steps={steps} t={ts}")
     return 0
@@ -6199,7 +6206,7 @@ def loop_complete(a):
     missing_gates = [g for g in req_gates if g not in gates]
 
     handoffs = []
-    with dot_lock(loops_dir):
+    with dot_lock(loops_dir), _loop_live_files(dot, agent, a.no_live) as files:
         st = _loop_load_state(dot, track)
         ack_events = []
         _loop_enforce_astra_ack_locked(dot, track, agent, contract, st, getattr(a, "profile_sha", None), pending_events=ack_events)
@@ -6281,8 +6288,7 @@ def loop_complete(a):
         goal_done = bool(st["goal_complete"])
         cont = bool(contract.get("continuous"))
 
-    if not a.no_live:
-        _loop_sync_live(dot, agent, "done", item_id, one_sum, evidence,
+        _loop_sync_live(files, dot, agent, "done", item_id, one_sum, evidence,
                         contract.get("objective") or completed.get("title") or item_id, one_sum,
                         "Claim next ready item" if (q_len or cont) and not goal_done else "Goal satisfied", contract)
 
@@ -6317,7 +6323,7 @@ def loop_block(a):
     is_hard = bool(a.hard_stop) or bool(_LOOP_HARD_STOP_RE.search(reason))
     is_false_refusal = (not is_hard) and (not a.force) and bool(_LOOP_FALSE_REFUSAL_RE.search(reason))
 
-    with dot_lock(loops_dir):
+    with dot_lock(loops_dir), _loop_live_files(dot, agent, a.no_live) as files:
         st = _loop_load_state(dot, track)
         ack_events = []
         _loop_enforce_astra_ack_locked(dot, track, agent, contract, st, getattr(a, "profile_sha", None), pending_events=ack_events)
@@ -6360,8 +6366,7 @@ def loop_block(a):
         max_blocks = _safe_int(contract.get("max_consecutive_blocks"), 3, 1)
         cont = bool(contract.get("continuous"))
 
-    if not a.no_live:
-        _loop_sync_live(dot, agent, "blocked", item_id, one_r, f"loop:{track}/{item_id}",
+        _loop_sync_live(files, dot, agent, "blocked", item_id, one_r, f"loop:{track}/{item_id}",
                         contract.get("objective") or parked.get("title") or item_id, one_r,
                         "Skip blocked item and claim/seed next unblocked item", contract, blocker_text=one_r)
 
