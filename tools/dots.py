@@ -2291,7 +2291,7 @@ def str_list(value):
 def mailboxes(agent):
     token("agent", agent)
     return sorted(
-        d for d in base_glob("*", "mail", glob.escape(agent))
+        mail_box(project_of(d), agent) for d in base_glob("*", "mail", glob.escape(agent))
         if os.path.isdir(d) and not _reserved_project(project_of(d))
     )
 
@@ -3241,10 +3241,31 @@ def mail_line(project, agent, kind, task, re_id, refs, body, sender):
     return {"v": 1, "id": new_id(), "t": now(), "from": sender, "to": agent, "task": task,
             "kind": kind, "re": re_id, "text": body, "refs": refs}
 
+def _check_agent_spelling(path: str) -> None:
+    """A literal Windows path can open another agent's entry with the caller's spelling."""
+    if not WINDOWS:
+        return
+    parent, name = os.path.split(path)
+    try:
+        fs.validate_path(parent)
+        entries = os.listdir(parent)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        die(f"cannot check agent name in {parent} ({exc.__class__.__name__})")
+    folded = name.lower()
+    for entry in entries:
+        if entry != name and entry.lower() == folded:
+            die(f"agent entry {name!r} differs only by case from {entry!r} in {parent}")
+
 def mail_box(project, agent, create=False):
     box = os.path.join(BASE, project, "mail", agent)
     if create:
+        if WINDOWS and not os.path.isdir(box):
+            _check_agent_spelling(box)
         ensure_dir(box)
+    # A concurrent creator can win with a different spelling even when makedirs succeeds.
+    _check_agent_spelling(box)
     return box
 
 def project_dirs():
@@ -3396,7 +3417,7 @@ def inbox(a):
             continue
         agents = [token("agent", a.agent)] if a.agent else sorted(os.listdir(mail_root))
         for agent in agents:
-            box = os.path.join(mail_root, agent)
+            box = mail_box(project, agent) if a.agent else os.path.join(mail_root, agent)
             if not os.path.isdir(box):
                 if a.agent:
                     die(f"no {project}/mail/{agent} folder")
@@ -3448,7 +3469,7 @@ def reply(a):
         if not dot:
             die(f"no dot for {agent}: pass --dot (no live/ folder names it)")
     new_box = not os.path.isdir(box)
-    ensure_dir(box)   # a first result may be the first line in this mailbox
+    box = mail_box(project, agent, create=True)   # a first result may be the first line in this mailbox
     msg = mail_line(project, agent, a.kind, task, re_id, refs, body, agent)
     append_unique(os.path.join(box, "out.jsonl"), msg)
     print(msg["id"], flush=True)
@@ -3521,6 +3542,7 @@ def wait_loop(dot, agent, timeout, expect=None):
     listen_dir = os.path.join(BASE, "listen")
     ensure_dir(listen_dir)
     path = os.path.join(listen_dir, f"{agent}.{os.getpid()}.json")
+    _check_agent_spelling(path)
     until = iso_after(timeout)
     stopping = False
 
@@ -5132,8 +5154,7 @@ def init(a):
     print(f"INIT base={base}")
     if os.path.abspath(base) != os.path.abspath(default_base()):
         if WINDOWS:
-            quoted = base.replace("'", "''")
-            print(f"INIT $env:DOTS_OPS_BASE='{quoted}' (PowerShell)")
+            print(f"INIT $env:DOTS_OPS_BASE={_shell_quote(base)} (PowerShell)")
         else:
             print(f"INIT export DOTS_OPS_BASE={shlex.quote(base)} (every other command resolves this folder)")
     for line in report:

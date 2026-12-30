@@ -1271,6 +1271,8 @@ def resolve_state_dir(raw: Optional[str] = None) -> str:
     expanded = os.path.abspath(os.path.expanduser(raw))
     if WINDOWS:
         fs.validate_path(expanded)
+        # Include the leaf so runtime.json always identifies an existing directory by its stored spelling.
+        return os.path.realpath(expanded)
     if _is_link(expanded):
         raise OSError(f"{expanded} must not be a symlink")
     parent = os.path.dirname(expanded)
@@ -1284,15 +1286,10 @@ def default_state_dir() -> str:
 
 
 def ensure_private_dir(path: str) -> str:
-    expanded = os.path.abspath(os.path.expanduser(path))
-    if _is_link(expanded):
-        raise OSError(f"{expanded} must not be a symlink")
     if WINDOWS:
-        fs.validate_path(expanded)
-    canon = resolve_state_dir(expanded)
-    if WINDOWS:
-        fs.private_dir(canon)
-        return canon
+        fs.private_dir(os.path.abspath(os.path.expanduser(path)))
+        return resolve_state_dir(path)
+    canon = resolve_state_dir(path)
     os.makedirs(canon, mode=0o700, exist_ok=True)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_dir = getattr(fs, "O_DIRECTORY", 0)
@@ -14710,6 +14707,18 @@ def _hook_read_loop_track(ops_base: str, dot: str, track: str) -> Optional[Dict[
     }
 
 
+def _hook_read_runtime(state_dir: str) -> Tuple[Dict[str, Any], bool]:
+    """Read the runtime and check liveness against the same directory identity in both hooks."""
+    try:
+        rt = read_runtime(state_dir)
+    except (OSError, ValueError):
+        return {}, False
+    # read_runtime already requires an exact match to the canonical state directory on Windows.
+    matches = WINDOWS or rt.get("state_dir") == os.path.abspath(state_dir)
+    pid = rt["pid"]
+    return rt, matches and pid > 1 and pid_alive(pid)
+
+
 def _hook_read_subagent_hub(state_dir: str, agent_id: Optional[str] = None) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "hub_alive": False,
@@ -14722,17 +14731,7 @@ def _hook_read_subagent_hub(state_dir: str, agent_id: Optional[str] = None) -> D
     }
     if not _hook_state_is_trusted_dir(state_dir):
         return out
-    rt: Dict[str, Any] = {}
-    with contextlib.suppress(OSError, ValueError):
-        rt = read_runtime(state_dir)
-    pid = rt.get("pid")
-    out["hub_alive"] = bool(
-        isinstance(pid, int)
-        and not isinstance(pid, bool)
-        and pid > 1
-        and pid_alive(pid)
-        and rt.get("state_dir") == os.path.abspath(state_dir)
-    )
+    rt, out["hub_alive"] = _hook_read_runtime(state_dir)
     out["require_astra_ack"] = bool(rt.get("require_astra_ack"))
     if isinstance(rt.get("ops_base"), str) and rt.get("ops_base"):
         out["ops_base"] = rt.get("ops_base")
@@ -15063,17 +15062,7 @@ def _hook_read_snapshot(state_dir: str) -> Dict[str, Any]:
     }
     if not _hook_state_is_trusted_dir(state_dir):
         return snap
-    rt: Dict[str, Any] = {}
-    with contextlib.suppress(OSError, ValueError):
-        rt = read_runtime(state_dir)
-    pid = rt.get("pid")
-    hub_alive = bool(
-        isinstance(pid, int)
-        and not isinstance(pid, bool)
-        and pid > 1
-        and pid_alive(pid)
-        and rt.get("state_dir") == os.path.abspath(state_dir)
-    )
+    _, hub_alive = _hook_read_runtime(state_dir)
     db_path = os.path.join(state_dir, "subdots.sqlite")
     db_exists = _hook_sqlite_files_safe(db_path)
     snap["hub_alive"] = hub_alive
