@@ -620,7 +620,7 @@ def _is_link(path):
     return os.path.islink(path)
 
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 PROTOCOL_VERSION = 1
 MCP_PROTOCOL_VERSION = "2024-11-05"
 

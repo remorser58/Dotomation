@@ -680,7 +680,7 @@ def _ops_env(base):
     return f"DOTS_OPS_BASE={_shell_quote(base)} "
 
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 DOTOMATION_REPO_URL = "https://github.com/remorser58/Dotomation"
 ASTRA_PROFILE_VERSION = "astra-v2"
 ASTRA_SOURCE_PIN = "93982d9f"

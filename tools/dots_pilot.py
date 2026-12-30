@@ -592,7 +592,7 @@ def _ops_env(base):
     return f"DOTS_OPS_BASE={_shell_quote(base)} "
 
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 DOTOMATION_REPO_URL = "https://github.com/remorser58/Dotomation"
 DEFAULT_IDLE_MAX_AGE_MIN = 1440
 WGPT_MAX_INSTRUCTIONS_CHARS = 3800

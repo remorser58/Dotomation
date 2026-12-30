@@ -4613,8 +4613,8 @@ class TestAstraSubagentHarnessV13(HubTestBase):
             self.assertEqual(block, blocks[0])
 
     def test_cross_tool_astra_parity_and_cli_prompt_and_provision_brief_redaction(self):
-        self.assertEqual(d.VERSION, "1.8.0")
-        self.assertEqual(sd.VERSION, "1.8.0")
+        self.assertEqual(d.VERSION, "1.8.1")
+        self.assertEqual(sd.VERSION, "1.8.1")
         self.assertEqual(sd.ASTRA_PROFILE_VERSION, "astra-v2")
         self.assertEqual(sd.ASTRA_SOURCE_PIN, "93982d9f")
         self.assertEqual(sd.DOT_ASSIGNMENT_RULE, d.DOT_ASSIGNMENT_RULE)
