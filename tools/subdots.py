@@ -1476,6 +1476,13 @@ def _flock_nb_with_retry(fh: Any, timeout_s: float = 0.05) -> None:
             time.sleep(0.005)
 
 
+def _check_mirror_spelling(path: str) -> None:
+    """The mirror shares its folders with dots.py and possibly other hubs."""
+    parent, name = os.path.split(path)
+    if name not in os.listdir(parent):
+        raise OSError(f"mirror entry does not match its stored spelling: {path}")
+
+
 def append_regular_jsonl(path: str, obj: Dict[str, Any], base_dir: Optional[str] = None) -> None:
     abs_path = os.path.abspath(path)
     filename = os.path.basename(abs_path)
@@ -1493,6 +1500,7 @@ def append_regular_jsonl(path: str, obj: Dict[str, Any], base_dir: Optional[str]
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
     with dir_ctx as dir_fd:
+        _check_mirror_spelling(parent)
         try:
             st = fs.lstat(filename, dir_fd=dir_fd)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
@@ -1509,6 +1517,7 @@ def append_regular_jsonl(path: str, obj: Dict[str, Any], base_dir: Optional[str]
         )
         opened = False
         try:
+            _check_mirror_spelling(abs_path)
             fst = os.fstat(fd)
             if not stat.S_ISREG(fst.st_mode):
                 raise OSError(f"{abs_path} is not a regular file")
@@ -1549,8 +1558,10 @@ def write_ops_atomic(path: str, data: str, base_dir: Optional[str] = None) -> No
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     tmp_name = f".{filename}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
     with dir_ctx as dir_fd:
+        _check_mirror_spelling(parent)
         try:
             st = fs.lstat(filename, dir_fd=dir_fd)
+            _check_mirror_spelling(abs_path)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 raise OSError(f"{abs_path} is not a regular file")
         except FileNotFoundError:
@@ -1573,6 +1584,7 @@ def write_ops_atomic(path: str, data: str, base_dir: Optional[str] = None) -> No
                 os.fsync(fh.fileno())
             try:
                 st = fs.lstat(filename, dir_fd=dir_fd)
+                _check_mirror_spelling(abs_path)
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                     raise OSError(f"{abs_path} is not a regular file")
             except FileNotFoundError:

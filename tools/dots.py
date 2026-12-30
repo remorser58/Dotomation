@@ -2288,11 +2288,32 @@ def str_list(value):
     """The strings of a list read from a root-writable file; any other shape is no items."""
     return [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
 
+def _check_agent_spelling(path: str) -> None:
+    """A case-insensitive lookup can open another agent's entry."""
+    parent, name = os.path.split(path)
+    try:
+        if WINDOWS:
+            fs.validate_path(parent)
+        if os.path.lexists(path) and name not in os.listdir(parent):
+            die(f"agent entry {name!r} does not match its stored spelling in {parent}")
+    except (OSError, ValueError) as exc:
+        die(f"cannot check agent name in {parent} ({exc.__class__.__name__})")
+
+
+def _agent_files(dot, agent):
+    live = os.path.join(BASE, "live", dot, f"{agent}.jsonl")
+    memory = os.path.join(BASE, "memory", dot, f"{agent}.json")
+    _check_agent_spelling(live)
+    _check_agent_spelling(memory)
+    return live, memory
+
+
 def mailboxes(agent):
     token("agent", agent)
+    # A literal glob can return the requested spelling even for a different agent.
     return sorted(
-        mail_box(project_of(d), agent) for d in base_glob("*", "mail", glob.escape(agent))
-        if os.path.isdir(d) and not _reserved_project(project_of(d))
+        d for d in base_glob("*", "mail", "*")
+        if os.path.basename(d) == agent and os.path.isdir(d) and not _reserved_project(project_of(d))
     )
 
 def answered_ids(outbox):
@@ -2508,9 +2529,8 @@ def tick(a):
     astra_profile_notices(dot, agent)
 
 def tick_locked(a, dot, agent, live_dir):
-    live_path = os.path.join(live_dir, f"{agent}.jsonl")
-    mem_dir = os.path.join(BASE, "memory", dot)
-    mem_path = os.path.join(mem_dir, f"{agent}.json")
+    live_path, mem_path = _agent_files(dot, agent)
+    mem_dir = os.path.dirname(mem_path)
     prev_line = (v1_lines(live_path) or [None])[-1] or {}
     prev = load_json(mem_path) or {}
 
@@ -2746,7 +2766,7 @@ def live_lane_summary(dot, coordinator=None, fill_after_min=10, window_min=LIVE_
             agents.add(agent)
     for agent in sorted(agents - coord_names):
         live_path = os.path.join(live_dir, f"{agent}.jsonl")
-        lines = v1_lines(live_path) if os.path.exists(live_path) else []
+        lines = v1_lines(live_path) if f"{agent}.jsonl" in entries else []
         last = lines[-1] if lines else None
         if last is None:
             rstate = roster_meta.get(agent, "")
@@ -2819,14 +2839,15 @@ def board_rows(dots):
             errors.append({"dot": dot, "error": f"roster.json: {dropped} slot(s) without a valid agent id skipped"})
         newest = None   # (t, agent) of the dot's newest live line, to judge the roster's own age
         names = list(roster)
-        names += sorted(f[:-6] for f in os.listdir(live_dir) if f.endswith(".jsonl") and f[:-6] not in names and TOKEN.match(f[:-6]))
-        if os.path.isdir(mem_dir):
-            names += sorted(f[:-5] for f in os.listdir(mem_dir) if f.endswith(".json") and f[:-5] not in names and TOKEN.match(f[:-5]))
+        live_names = {f[:-6] for f in os.listdir(live_dir) if f.endswith(".jsonl") and TOKEN.fullmatch(f[:-6])}
+        mem_names = {f[:-5] for f in os.listdir(mem_dir) if f.endswith(".json") and TOKEN.fullmatch(f[:-5])} if os.path.isdir(mem_dir) else set()
+        names += sorted(live_names.difference(names))
+        names += sorted(mem_names.difference(names))
         for agent in names:
             live_path = os.path.join(live_dir, f"{agent}.jsonl")
-            lines = v1_lines(live_path)
+            lines = v1_lines(live_path) if agent in live_names else []
             last = (lines or [None])[-1]
-            mem = load_json(os.path.join(mem_dir, f"{agent}.json"))
+            mem = load_json(os.path.join(mem_dir, f"{agent}.json")) if agent in mem_names else None
             age = age_min(last["t"]) if last else None
             listener = listen_state(agent)
             flags = []
@@ -3023,9 +3044,10 @@ def board(a):
 
 def memo(a):
     dot, agent = token("DOT", a.dot), token("agent", a.agent)
-    mem = load_json(os.path.join(BASE, "memory", dot, f"{agent}.json"))
+    live_path, mem_path = _agent_files(dot, agent)
+    mem = load_json(mem_path)
     print(json.dumps(_redact_tree(mem), ensure_ascii=False, indent=1) if mem else f"(no memory for {dot}/{agent})")
-    for ln in v1_lines(os.path.join(BASE, "live", dot, f"{agent}.jsonl"))[-3:]:
+    for ln in v1_lines(live_path)[-3:]:
         print(
             f"live {_clean_term(_redact_text(ln['t']))} {_clean_term(_redact_text(ln['state']))} "
             f"host={_clean_term(_redact_text(ln['host']))} task={_clean_term(_redact_text(ln['task']))}"
@@ -3241,28 +3263,9 @@ def mail_line(project, agent, kind, task, re_id, refs, body, sender):
     return {"v": 1, "id": new_id(), "t": now(), "from": sender, "to": agent, "task": task,
             "kind": kind, "re": re_id, "text": body, "refs": refs}
 
-def _check_agent_spelling(path: str) -> None:
-    """A literal Windows path can open another agent's entry with the caller's spelling."""
-    if not WINDOWS:
-        return
-    parent, name = os.path.split(path)
-    try:
-        fs.validate_path(parent)
-        entries = os.listdir(parent)
-    except FileNotFoundError:
-        return
-    except (OSError, ValueError) as exc:
-        die(f"cannot check agent name in {parent} ({exc.__class__.__name__})")
-    folded = name.lower()
-    for entry in entries:
-        if entry != name and entry.lower() == folded:
-            die(f"agent entry {name!r} differs only by case from {entry!r} in {parent}")
-
 def mail_box(project, agent, create=False):
     box = os.path.join(BASE, project, "mail", agent)
     if create:
-        if WINDOWS and not os.path.isdir(box):
-            _check_agent_spelling(box)
         ensure_dir(box)
     # A concurrent creator can win with a different spelling even when makedirs succeeds.
     _check_agent_spelling(box)
@@ -5705,10 +5708,9 @@ def _loop_sync_live(dot, agent, state, task, note, evidence, goal, doing, next_s
     live_dir = os.path.join(BASE, "live", dot)
     if not os.path.isdir(live_dir):
         return
-    mem_dir = os.path.join(BASE, "memory", dot)
-    live_path = os.path.join(live_dir, f"{agent}.jsonl")
-    mem_path = os.path.join(mem_dir, f"{agent}.json")
     with dot_lock(live_dir):
+        live_path, mem_path = _agent_files(dot, agent)
+        mem_dir = os.path.dirname(mem_path)
         prev_line = (v1_lines(live_path) or [None])[-1] or {}
         prev_mem = load_json(mem_path) or {}
         ts = now()
