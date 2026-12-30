@@ -1544,7 +1544,12 @@ def append_regular_jsonl(path: str, obj: Dict[str, Any], base_dir: Optional[str]
 @contextlib.contextmanager
 def _mirror_tick_lock(base_dir: str, dot: str):
     """Match dots.py's dot_lock while retaining the mirror's bounded wait."""
+    # An existing memory directory can be the only record of the dot's spelling.
+    with contextlib.suppress(FileNotFoundError):
+        with open_ops_dir_nofollow(base_dir, ("memory", dot), create=False):
+            _check_mirror_spelling(os.path.join(base_dir, "memory", dot))
     with open_ops_dir_nofollow(base_dir, ("live", dot)) as live_fd:
+        _check_mirror_spelling(os.path.join(base_dir, "live", dot))
         fd = fs.open(".tick.lock", os.O_CREAT | os.O_RDWR, 0o600, dir_fd=live_fd) if WINDOWS else live_fd
         try:
             _flock_nb_with_retry(fd)

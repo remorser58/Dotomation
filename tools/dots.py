@@ -2288,23 +2288,33 @@ def str_list(value):
     """The strings of a list read from a root-writable file; any other shape is no items."""
     return [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
 
-def _check_agent_spelling(path: str) -> None:
-    """A case-insensitive lookup can open another agent's entry."""
+def _check_entry_spelling(path: str) -> None:
+    """A case-insensitive lookup can open another dot or agent."""
     parent, name = os.path.split(path)
     try:
         if WINDOWS:
             fs.validate_path(parent)
         if os.path.lexists(path) and name not in os.listdir(parent):
-            die(f"agent entry {name!r} does not match its stored spelling in {parent}")
+            die(f"entry {name!r} does not match its stored spelling in {parent}")
     except (OSError, ValueError) as exc:
-        die(f"cannot check agent name in {parent} ({exc.__class__.__name__})")
+        die(f"cannot check entry name in {parent} ({exc.__class__.__name__})")
+
+
+def _ensure_dot_dirs(base, dot):
+    live = os.path.join(base, "live", dot)
+    memory = os.path.join(base, "memory", dot)
+    _check_entry_spelling(memory)
+    for path in (live, memory):
+        _ensure_dir_under(base, path)
+        _check_entry_spelling(path)
 
 
 def _agent_files(dot, agent):
     live = os.path.join(BASE, "live", dot, f"{agent}.jsonl")
     memory = os.path.join(BASE, "memory", dot, f"{agent}.json")
-    _check_agent_spelling(live)
-    _check_agent_spelling(memory)
+    for path in (live, memory):
+        _check_entry_spelling(os.path.dirname(path))
+        _check_entry_spelling(path)
     return live, memory
 
 
@@ -3268,7 +3278,7 @@ def mail_box(project, agent, create=False):
     if create:
         ensure_dir(box)
     # A concurrent creator can win with a different spelling even when makedirs succeeds.
-    _check_agent_spelling(box)
+    _check_entry_spelling(box)
     return box
 
 def project_dirs():
@@ -3545,7 +3555,7 @@ def wait_loop(dot, agent, timeout, expect=None):
     listen_dir = os.path.join(BASE, "listen")
     ensure_dir(listen_dir)
     path = os.path.join(listen_dir, f"{agent}.{os.getpid()}.json")
-    _check_agent_spelling(path)
+    _check_entry_spelling(path)
     until = iso_after(timeout)
     stopping = False
 
@@ -5135,8 +5145,7 @@ def init(a):
         try:
             for d in cfg["dots"]:
                 if isinstance(d, dict) and isinstance(d.get("id"), str):
-                    _ensure_dir_under(base, os.path.join(base, "live", d["id"]))
-                    _ensure_dir_under(base, os.path.join(base, "memory", d["id"]))
+                    _ensure_dot_dirs(base, d["id"])
             for p in cfg["projects"]:
                 if isinstance(p, dict) and isinstance(p.get("id"), str):
                     _ensure_dir_under(base, os.path.join(base, p["id"], "mail"))
@@ -5712,7 +5721,11 @@ def _loop_live_files(dot, agent, no_live):
         yield None
         return
     with dot_lock(live_dir):
-        yield _agent_files(dot, agent)
+        files = _agent_files(dot, agent)
+        for path in files:
+            if not regular(path):
+                die(f"cannot record progress in {path}: it is not a regular file")
+        yield files
 
 
 def _loop_sync_live(files, dot, agent, state, task, note, evidence, goal, doing, next_step, contract, blocker_text=None):
@@ -5898,10 +5911,13 @@ def loop_init(a):
         "updated_at": ts,
     }
     loops_dir = _loop_dir(dot)
+    _check_entry_spelling(loops_dir)
+    try:
+        _ensure_dot_dirs(BASE, dot)
+    except OSError as exc:
+        die(f"cannot create live or memory directory for {dot} ({exc.__class__.__name__})")
     ensure_dir(loops_dir)
     ensure_dir(os.path.dirname(cpath))
-    ensure_dir(os.path.join(BASE, "live", dot))
-    ensure_dir(os.path.join(BASE, "memory", dot))
     raw_bytes = (json.dumps(contract, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
     sha = hashlib.sha256(raw_bytes).hexdigest()
     with dot_lock(loops_dir):
@@ -5996,7 +6012,6 @@ def _loop_try_claim_once(dot, track, agent, contract, no_live):
                 st["active"] = item
                 st["last_activity_at"] = item["claimed_at"]
                 st["last_agent"] = agent
-                st["agent_profile_seen"][agent] = bundle["sha256"]
                 _loop_save_state(dot, track, st)
                 _loop_emit_event(dot, track, "claim", {"item_id": item["id"], "agent": agent, "title": item.get("title", "")})
                 ctitle_s = _clean_oneline(_redact_text(str(item.get("title") or "")))
@@ -6005,6 +6020,10 @@ def _loop_try_claim_once(dot, track, agent, contract, no_live):
                 _loop_sync_live(files, dot, agent, "start", item["id"], f"Claimed {track} item: {ctitle_s}",
                                 f"loop:{track}/{item['id']}", contract.get("objective") or ctitle_s, ctitle_s,
                                 f"Complete or progress {item['id']}", contract)
+                # If publication fails, a retry on the active item must still supply the profile.
+                if show_full:
+                    st["agent_profile_seen"][agent] = bundle["sha256"]
+                    _loop_save_state(dot, track, st)
                 return 0, lines, st, show_full
         max_items = _safe_int(contract.get("max_items"), 0, 0)
         if contract.get("continuous") and not st.get("goal_complete"):
