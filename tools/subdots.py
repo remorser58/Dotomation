@@ -588,7 +588,7 @@ if WINDOWS:
     if __name__ == "__main__":
         for _stream in (sys.stdin, sys.stdout, sys.stderr):
             if _stream is not None:
-                _stream.reconfigure(encoding="utf-8", newline="\n")
+                _stream.reconfigure(encoding="utf-8", newline=None if _stream is sys.stdin else "\n")
 else:
     import fcntl
     fs = os
@@ -1243,6 +1243,8 @@ def resolve_state_dir(raw: Optional[str] = None) -> str:
     if raw is None:
         raw = os.environ.get("SUBDOTS_STATE_DIR") or "~/.subdots"
     expanded = os.path.abspath(os.path.expanduser(raw))
+    if WINDOWS:
+        fs.validate_path(expanded)
     if _is_link(expanded):
         raise OSError(f"{expanded} must not be a symlink")
     parent = os.path.dirname(expanded)
@@ -1960,10 +1962,19 @@ def check_path_policy(rel_posix: str, contract: Optional[Dict[str, Any]], *, wri
 def _extract_abs_workspace_rel(ws_real: str, abs_path: str) -> Optional[str]:
     """Map an absolute path (without '..') to relative POSIX path inside ws_real, or None if outside."""
     norm = os.path.normpath(re.sub(r"/+", "/", abs_path))
-    if WINDOWS and os.path.splitdrive(ws_real)[0].lower() != os.path.splitdrive(norm)[0].lower():
-        return None
+    if WINDOWS:
+        try:
+            fs.validate_path(norm)
+        except (OSError, ValueError):
+            return None
+        # GetTempPath may return short names even when the workspace stores long names.
+        norm = os.path.realpath(norm)
+        if os.path.splitdrive(ws_real)[0].lower() != os.path.splitdrive(norm)[0].lower():
+            return None
     if os.path.commonpath([ws_real, norm]) == ws_real:
         return "." if norm == ws_real else os.path.relpath(norm, ws_real).replace(os.sep, "/")
+    if WINDOWS:
+        return None
     parts = [p for p in norm.split("/") if p]
     cur = "/"
     for idx, part in enumerate(parts):
@@ -3891,6 +3902,8 @@ class HubCore:
             return
         # A dots.py from before 1.7.1 asks for a newer release after its commands unless this says no.
         env = dict(os.environ, DOTS_AUTO_UPDATE="0")
+        if WINDOWS:
+            env["PYTHONIOENCODING"] = "utf-8"
         if self.mirror.ops_base:
             env["DOTS_OPS_BASE"] = self.mirror.ops_base
 
@@ -3964,8 +3977,10 @@ class HubCore:
                 return "limit", ln
             if ln.startswith(f"DOT_USAGE {dot} "):
                 return ("ok" if ln.startswith(f"DOT_USAGE {dot} ok") else "unreadable"), ln
+        safe = self._scrub_hook_argv(argv)
+        command = "& " + " ".join(map(_shell_quote, safe)) if WINDOWS else shlex.join(safe)
         return "unreadable", (f"DOT_USAGE {dot} unreadable: the usage check printed no DOT_USAGE line for {dot} "
-                              f"(exit {rc}); action: run `{shlex.join(self._scrub_hook_argv(argv))}` to see why")
+                              f"(exit {rc}); action: run `{command}` to see why")
 
     def _usage_known(self, dot: str, states: Sequence[str] = ("limit", "ok", "unreadable")) -> Optional[str]:
         """The line of the last usage check for `dot` within USAGE_SHOWN_S, when its state is in `states`."""
@@ -11075,7 +11090,13 @@ def _hub_start_flags(a: argparse.Namespace) -> List[str]:
 
 def _resolved_ops_base(a: argparse.Namespace) -> Optional[str]:
     ops_base = a.ops_base or (os.environ.get("DOTS_OPS_BASE") if a.mirror_ops else None)
-    return os.path.abspath(os.path.expanduser(ops_base)) if ops_base else None
+    if not ops_base:
+        return None
+    expanded = os.path.abspath(os.path.expanduser(ops_base))
+    if WINDOWS:
+        fs.validate_path(expanded)
+        return os.path.realpath(expanded)
+    return expanded
 
 
 def _ran_with(a: argparse.Namespace) -> argparse.Namespace:

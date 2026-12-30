@@ -755,7 +755,7 @@ class DotsPilotTests(unittest.TestCase):
             fail_dots = os.path.join(self.tmp, "dots_fail.py")
             fail_src = "import sys\nprint('boom sk-secret1234567890', file=sys.stderr)\nsys.exit(2)\n"
             pathlib.Path(fail_dots).write_text(fail_src, encoding="utf-8")
-            fail_sha = hashlib.sha256(fail_src.encode("utf-8")).hexdigest()
+            fail_sha = hashlib.sha256(pathlib.Path(fail_dots).read_bytes()).hexdigest()
             p3_cfg_path = os.path.join(p3, "config.json")
             p3_cfg = _read_json(p3_cfg_path)
             p3_cfg["dots_py"] = fail_dots
@@ -804,7 +804,7 @@ class DotsPilotTests(unittest.TestCase):
             badjson_src = "import sys\nprint('[]')\nsys.exit(0)\n"
             pathlib.Path(badjson_dots).write_text(badjson_src, encoding="utf-8")
             p3_cfg["dots_py"] = badjson_dots
-            p3_cfg["dots_sha256"] = hashlib.sha256(badjson_src.encode("utf-8")).hexdigest()
+            p3_cfg["dots_sha256"] = hashlib.sha256(pathlib.Path(badjson_dots).read_bytes()).hexdigest()
             _write_json(p3_cfg_path, p3_cfg)
 
             once_badjson = run_pilot(["once"], p3)
@@ -865,7 +865,7 @@ class DotsPilotTests(unittest.TestCase):
                 "dot": "REM17",
                 "ops_base": 123,
                 "dots_py": badjson_dots,
-                "dots_sha256": hashlib.sha256(badjson_src.encode("utf-8")).hexdigest(),
+                "dots_sha256": hashlib.sha256(pathlib.Path(badjson_dots).read_bytes()).hexdigest(),
             })
             bad_ops_st = run_pilot(["status", "--json"], p3)
             self.assertEqual(bad_ops_st.returncode, 0, bad_ops_st.stderr)
@@ -1161,7 +1161,7 @@ class DotsPilotTests(unittest.TestCase):
         sync1 = json.loads(run_pilot(["vm-backup", "sync-anchor", "--json"], self.pilot_dir).stdout)
         self.assertTrue(sync1["ok"])
         self.assertEqual(sync1["job_count"], 1)
-        self.assertTrue(any(f.endswith("/job-job-vm-1.json") for f in sync1["job_files"]))
+        self.assertTrue(any(os.path.basename(f) == "job-job-vm-1.json" for f in sync1["job_files"]))
         st2 = json.loads(run_pilot(["vm-backup", "status", "--json"], self.pilot_dir).stdout)
         self.assertEqual(st2["parity"], "MATCH")
 
@@ -1180,7 +1180,7 @@ class DotsPilotTests(unittest.TestCase):
             "anchor": {"phase": "ACTIVE", "rev": 1, "head": "h-anc", "attempt": 0}
         })
         sync_anc = json.loads(run_pilot(["vm-backup", "sync-anchor", "--json"], self.pilot_dir).stdout)
-        self.assertTrue(any(f.endswith("/job-anchor.json") for f in sync_anc["job_files"]))
+        self.assertTrue(any(os.path.basename(f) == "job-anchor.json" for f in sync_anc["job_files"]))
         self.assertEqual(json.loads(run_pilot(["vm-backup", "status", "--json"], self.pilot_dir).stdout)["parity"], "MATCH")
 
         # Adversarial rev/attempt/store_uuid in ledger rejected in restore-cmd

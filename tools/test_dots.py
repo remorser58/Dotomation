@@ -1361,7 +1361,7 @@ class WatchTests(Base):
         res = run(["watch", "--expect-sha256", "0" * 64], self.base)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("WATCH_TOOL_CHANGED", res.stdout)
-        real = hashlib.sha256(read(SCRIPT).encode()).hexdigest()
+        real = hashlib.sha256(pathlib.Path(SCRIPT).read_bytes()).hexdigest()
         res = run(["watch", "--expect-sha256", real], self.base)
         self.assertNotIn("WATCH_TOOL_CHANGED", res.stdout)
 
@@ -1508,18 +1508,18 @@ class WatchTests(Base):
         self.config_with(wake=wake, watch={"after_min": 0, "notify_after_min": 100})
         marker = os.path.join(self.base, "listen", "agent-1.4242.json")
         os.makedirs(os.path.dirname(marker), exist_ok=True)
-        d.write_atomic(marker, json.dumps({"pid": 1, "host": socket.gethostname(),
+        d.write_atomic(marker, json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
                                            "until": d.iso_after(23 * 3600)}) + "\n")
         outside = tempfile.TemporaryDirectory()
         self.addCleanup(outside.cleanup)
         state = os.path.join(outside.name, "ledger.json")
-        real = hashlib.sha256(read(SCRIPT).encode()).hexdigest()
+        real = hashlib.sha256(pathlib.Path(SCRIPT).read_bytes()).hexdigest()
         args = ["watch", "--wake-cmd", json.dumps(wake), "--notify-cmd", json.dumps([sys.executable, "-c", "pass"]),
                 "--after-min", "0", "--notify-after-min", "100", "--state", state,
                 "--expect-sha256", real]
         res = run(args, self.base)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn(f"WATCH_HELD proj agent-1 {mid} age=0m pid=1", res.stdout)
+        self.assertIn(f"WATCH_HELD proj agent-1 {mid} age=0m pid={os.getpid()}", res.stdout)
         self.assertIn("read=no", res.stdout)
         self.assertNotIn("WATCH_TOOL_CHANGED", res.stdout)
         self.assertNotIn("WATCH_WAKE", res.stdout)   # a real waiter would have consumed the mail
@@ -1535,7 +1535,7 @@ class WatchTests(Base):
         ntarget, notify = self.recorder("notify.txt")
         marker = os.path.join(self.base, "listen", "agent-1.4242.json")
         os.makedirs(os.path.dirname(marker), exist_ok=True)
-        d.write_atomic(marker, json.dumps({"pid": 1, "host": socket.gethostname(),
+        d.write_atomic(marker, json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
                                            "until": d.iso_after(23 * 3600)}) + "\n")
         base_args = ["watch", "--wake-cmd", json.dumps(wake), "--notify-cmd", json.dumps(notify),
                      "--after-min", "0"]
@@ -1590,7 +1590,7 @@ class WatchTests(Base):
         cmd = ["watch", "--wake-cmd", json.dumps(wake)]
         marker = os.path.join(self.base, "listen", "agent-1.4242.json")
         os.makedirs(os.path.dirname(marker), exist_ok=True)
-        d.write_atomic(marker, json.dumps({"pid": 1, "host": socket.gethostname(),
+        d.write_atomic(marker, json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
                                            "until": d.iso_after(86400 + 180)}) + "\n")
         res = run(cmd, self.base)
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -1598,7 +1598,7 @@ class WatchTests(Base):
         self.assertFalse(os.path.exists(target))
         self.assertTrue(os.path.exists(marker))   # the watchdog never prunes a marker it believes
         # a day and a half out is still not a waiter: the slack is an hour, not an open-ended cap
-        d.write_atomic(marker, json.dumps({"pid": 1, "host": socket.gethostname(),
+        d.write_atomic(marker, json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
                                            "until": d.iso_after(86400 + 7200)}) + "\n")
         res = run(cmd, self.base)
         self.assertIn(f"WATCH_WAKE proj agent-1 {mid}", res.stdout)
@@ -1869,7 +1869,7 @@ class WatchTests(Base):
         body = "import json\ndef inspect(root):\n    return json.loads((root / 'jobs.json').read_text())\n"
         with open(script, "w", encoding="utf-8") as fh:
             fh.write(body)
-        return ["--recovery-script", script, "--recovery-sha256", hashlib.sha256(body.encode()).hexdigest(),
+        return ["--recovery-script", script, "--recovery-sha256", hashlib.sha256(pathlib.Path(script).read_bytes()).hexdigest(),
                 "--ledger", f"DOT-A={ledger}"]
 
     def test_vm_work_without_a_ledger_job_is_reported_once(self):
@@ -3806,7 +3806,7 @@ class LoopTests(Base):
             rec_script = os.path.join(rec_dir, "rec.py")
             rec_body = "import json\ndef inspect(root):\n    return json.loads((root / 'jobs.json').read_text())\n"
             pathlib.Path(rec_script).write_text(rec_body, encoding="utf-8")
-            rec_sha = hashlib.sha256(rec_body.encode("utf-8")).hexdigest()
+            rec_sha = hashlib.sha256(pathlib.Path(rec_script).read_bytes()).hexdigest()
             jobs_p = os.path.join(rec_dir, "jobs.json")
             pathlib.Path(jobs_p).write_text(json.dumps({"vm-job-1": {"phase": "ACTIVE", "rev": 3, "head": "sha333"}}), encoding="utf-8")
             anchor_dir = os.path.join(outer, "anchors")

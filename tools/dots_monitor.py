@@ -556,7 +556,7 @@ if WINDOWS:
     if __name__ == "__main__":
         for _stream in (sys.stdin, sys.stdout, sys.stderr):
             if _stream is not None:
-                _stream.reconfigure(encoding="utf-8", newline="\n")
+                _stream.reconfigure(encoding="utf-8", newline=None if _stream is sys.stdin else "\n")
 else:
     import fcntl
     fs = os
@@ -872,7 +872,8 @@ def probe_reader(tail_bytes, nonce):
     """One bounded read. A failed tail aborts its frame, even after partial output."""
     return """read_probe() {
   limit=${4:-%d}
-  if [ -r "$1" ] && size=$(wc -c 2>&1 < "$1"); then
+  size=${5:-}
+  if [ -r "$1" ] && { [ -n "$size" ] || size=$(wc -c 2>&1 < "$1"); }; then
     while [ "${size# }" != "$size" ]; do size=${size# }; done
     case "$size" in ''|*[!0-9]*) ;; *)
       printf '%%s %%s\\n' "$2" "$size"
@@ -917,14 +918,24 @@ def ledger_script(root, dots, tail_bytes, nonce, roster_max_bytes=None, loops_ro
         parts.append('  fi')
     parts.append('  d="$root/$dot"')
     parts.append("""  if [ ! -d "$d" ]; then printf '==NODIR %s\\n'; continue; fi""" % nonce)
-    parts.append('  n=0')
+    # Counting each file in a separate shell process dominates a large local scan on Windows.
+    # Keep names in argv. Never open a path taken from a utility's output.
+    parts.append('  set --')
     parts.append('  for f in "$d"/*.jsonl; do')
     parts.append('    [ -f "$f" ] || continue')
-    parts.append('    n=$((n+1))')
-    parts.append("""    [ "$n" -le %d ] || { printf '==TOOMANY %s\\n'; break; }"""
+    parts.append("""    [ "$#" -lt %d ] || { printf '==TOOMANY %s\\n'; break; }"""
                  % (MAX_LIVE_FILES, nonce))
-    parts.append('    read_probe "$f" "==FILE %s ${f##*/}" "==UNREAD %s ${f##*/}"' % (nonce, nonce))
+    parts.append('    set -- "$@" "$f"')
     parts.append('  done')
+    parts.append("""  sizes=''
+  if [ "$#" -gt 1 ]; then sizes=$(wc -c -- "$@" 2>/dev/null) || sizes=''; fi
+  for f in "$@"; do
+    count=''
+    if IFS=' ' read -r bytes name && [ "$name" = "$f" ]; then count=$bytes; fi
+    read_probe "$f" "==FILE %s ${f##*/}" "==UNREAD %s ${f##*/}" %d "$count"
+  done <<DOTS_SIZES
+$sizes
+DOTS_SIZES""" % (nonce, nonce, tbytes))
     parts.append('  if [ -f "$d/roster.json" ]; then')
     parts.append('    read_probe "$d/roster.json" "==FILE %s roster.json" "==UNREAD %s roster.json" %d'
                  % (nonce, nonce, rmax))

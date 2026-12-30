@@ -560,7 +560,7 @@ if WINDOWS:
     if __name__ == "__main__":
         for _stream in (sys.stdin, sys.stdout, sys.stderr):
             if _stream is not None:
-                _stream.reconfigure(encoding="utf-8", newline="\n")
+                _stream.reconfigure(encoding="utf-8", newline=None if _stream is sys.stdin else "\n")
 else:
     import fcntl
     fs = os

@@ -337,24 +337,23 @@ class TestLedgerFraming(unittest.TestCase):
             dot = Path(tmp) / "DOT-A"
             dot.mkdir()
             log = Path(tmp) / "app.log"
-            handles = contextlib.ExitStack()
-            self.addCleanup(handles.close)
             for path, text in ((dot / "writer.jsonl", record()),
                                (dot / "roster.json", '{"slots": []}'),
                                (log, log_line(1))):
                 path.write_text(text, encoding="utf-8")
                 if dm.WINDOWS:
-                    handle = dm.fs.kernel.CreateFileW(str(path), 0x80000000, 0, None, 3, 0, None)
-                    self.assertNotEqual(handle, dm.fs.PTR(-1).value)
-                    handles.callback(dm.fs.kernel.CloseHandle, handle)
+                    # Deny read data but retain directory enumeration and deletion for cleanup.
+                    subprocess.run(["icacls", str(path), "/deny", "*" + dm.fs.user_sid() + ":(RD)"],
+                                   check=True, capture_output=True, timeout=10)
+                    with self.assertRaises(PermissionError):
+                        path.read_bytes()
                 else:
                     path.chmod(0)
                     if os.access(path, os.R_OK):
                         self.skipTest("the test user can read files with mode 000")
             config = base_config(activity=[{"dot": "DOT-A", "host": "local", "path": str(log)}])
             config["ledger"]["root"] = tmp
-            with handles:
-                snapshot = dm.build_snapshot(config, dm.Transport(10, 10), NOW)
+            snapshot = dm.build_snapshot(config, dm.Transport(10, 10), NOW)
 
         table = dm.render_table(snapshot)
         self.assertIn("DOTS_ERROR ledger DOT-A: writer.jsonl unreadable", table)
