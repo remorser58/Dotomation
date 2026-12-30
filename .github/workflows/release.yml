@@ -11,9 +11,19 @@ permissions:
 jobs:
   test:
     # ubuntu-latest is 26.04, which has no Python 3.9 build for setup-python; 24.04 still has 3.9.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.platform.os }}
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      OMATION_MEMORY_WRITER: 'off'
     strategy:
+      fail-fast: false
       matrix:
+        platform:
+          - { os: ubuntu-24.04, shard: 0, total: 1 }
+          - { os: windows-latest, shard: 0, total: 4 }
+          - { os: windows-latest, shard: 1, total: 4 }
+          - { os: windows-latest, shard: 2, total: 4 }
+          - { os: windows-latest, shard: 3, total: 4 }
         python: ['3.9', '3.12']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -23,11 +33,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Verify release tag
+        shell: bash
         env:
           TAG: ${{ github.ref_name }}
           PYTHONPATH: tools
         run: |
-          python3 - <<'PY'
+          python -B - <<'PY'
           import os
           import re
           from dots import VERSION as DOTS_VERSION
@@ -45,7 +56,23 @@ jobs:
                   f"Tag {tag!r} must match v{DOTS_VERSION} (dots={DOTS_VERSION!r}, subdots={SUBDOTS_VERSION!r}, pilot={PILOT_VERSION!r})"
               )
           PY
-      - run: python3 -m unittest discover -s tools
+      - name: Run discovered tests
+        shell: python -B {0}
+        run: |
+          import unittest
+
+          def cases(suite):
+              for test in suite:
+                  if isinstance(test, unittest.TestSuite):
+                      yield from cases(test)
+                  else:
+                      yield test
+
+          suite = unittest.defaultTestLoader.discover("tools")
+          shard, total = ${{ matrix.platform.shard }}, ${{ matrix.platform.total }}
+          tests = list(cases(suite))[shard::total]
+          result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(tests))
+          raise SystemExit(not tests or not result.wasSuccessful())
 
   release:
     needs: test

@@ -29,7 +29,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 sys.dont_write_bytecode = True  # leave no __pycache__ next to the tool
 
 def setUpModule():
-    isolation = mock.patch.dict(os.environ, {"OMATION_MEMORY_WRITER": "off"})
+    home = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(home.cleanup)
+    isolation = mock.patch.dict(os.environ, {"OMATION_MEMORY_WRITER": "off", "DOTS_ASIDE": "",
+                                             "USERPROFILE": home.name, "HOME": home.name})
     isolation.start()
     unittest.addModuleCleanup(isolation.stop)
 
@@ -55,7 +58,7 @@ def run(args, base, stdin=None, timeout=20, env=None):
     if env:
         merged.update(env)
     return subprocess.run([sys.executable, SCRIPT] + list(args), input=stdin, env=merged,
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, encoding="utf-8", timeout=timeout)
 
 
 def spawn(args, base, body=None, env=None):
@@ -68,7 +71,8 @@ def spawn(args, base, body=None, env=None):
     if env:
         merged.update(env)
     p = subprocess.Popen([sys.executable, SCRIPT] + list(args), env=merged, stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if d.WINDOWS else 0,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
     if body is not None:
         p.stdin.write(body)
         p.stdin.close()
@@ -211,9 +215,9 @@ class WaitTests(Base):
 
     def test_sigterm_removes_the_marker_and_exits_four(self):
         p = self.start_wait()
-        p.send_signal(signal.SIGTERM)
-        p.communicate(timeout=10)
-        self.assertEqual(p.returncode, 4)  # not 0: no mail was delivered
+        p.send_signal(signal.CTRL_BREAK_EVENT if d.WINDOWS else signal.SIGTERM)
+        _, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 4, err)  # not 0: no mail was delivered
         self.assertEqual(marker_files(self.base), [])
 
     def test_marker_records_pid_dot_until_and_host(self):
@@ -223,14 +227,14 @@ class WaitTests(Base):
         self.assertEqual(marker["dot"], "DOT-A")
         self.assertIsNotNone(d.parse_t(marker["until"]))
         self.assertTrue(marker["host"])
-        p.send_signal(signal.SIGTERM)
+        p.send_signal(signal.CTRL_BREAK_EVENT if d.WINDOWS else signal.SIGTERM)
         p.communicate(timeout=10)
 
     def test_two_waiters_keep_their_own_marker(self):
         first = self.start_wait()
         second = self.start_wait()
         self.assertTrue(wait_for(lambda: len(marker_files(self.base)) == 2, 5.0), marker_files(self.base))
-        second.send_signal(signal.SIGTERM)
+        second.send_signal(signal.CTRL_BREAK_EVENT if d.WINDOWS else signal.SIGTERM)
         second.communicate(timeout=10)
         # the survivor still owns a marker, so send does not fall through to the wake command
         self.assertEqual(len(marker_files(self.base)), 1)
@@ -308,6 +312,7 @@ class WaitTests(Base):
         self.assertIn("it stays unread", res.stderr)      # said once, on stderr, not raised
         self.assertNotIn("Traceback", res.stderr)
 
+    @unittest.skipIf(os.name == "nt", "POSIX named FIFO and nonblocking open semantics")
     def test_a_fifo_in_place_of_the_inbox_does_not_hang_wait(self):
         # the same FIFO an agent holding `wait` open would otherwise sit on forever: it reads as no
         # mail, so the command reaches its own timeout instead of blocking past it
@@ -552,6 +557,7 @@ class MailTests(Base):
         self.assertIn("MAIL none", run(["inbox"], self.base).stdout)
         self.assertEqual(d.marker(os.path.join(self.base, "proj", "mail", "agent-1", ".main-read")), reply_id)
 
+    @unittest.skipIf(os.name == "nt", "POSIX named FIFO and nonblocking open semantics")
     def test_a_fifo_in_place_of_the_inbox_is_refused_on_append(self):
         # appending is the other direction: opening a FIFO for writing blocks until a reader appears, so
         # the sender refuses the path instead of hanging, and writes no partial line
@@ -904,7 +910,7 @@ class BoardEvidenceTests(Base):
         try:
             self.assertNotIn("MAIL_WAITING", board_rows(self.base)["agent-1"]["flags"])
         finally:
-            p.send_signal(signal.SIGTERM)
+            p.send_signal(signal.CTRL_BREAK_EVENT if d.WINDOWS else signal.SIGTERM)
             p.communicate(timeout=10)
 
     def test_a_done_line_with_newer_mail_is_a_stale_claim(self):
@@ -1348,7 +1354,7 @@ class WatchTests(Base):
             self.assertNotIn("WATCH_WAKE", res.stdout)
             self.assertFalse(os.path.exists(target))
         finally:
-            p.send_signal(signal.SIGTERM)
+            p.send_signal(signal.CTRL_BREAK_EVENT if d.WINDOWS else signal.SIGTERM)
             p.communicate(timeout=10)
 
     def test_the_expected_hash_catches_a_swapped_tool(self):
@@ -1377,7 +1383,7 @@ class WatchTests(Base):
         mid = self.waiting_message(read=False)
         target, argv = self.recorder("wake.txt")
         ntarget, notify = self.recorder("notify.txt", ("{id}", "{age}"))
-        self.config_with(wake=["/usr/bin/true"], notify=["/usr/bin/true"],
+        self.config_with(wake=[sys.executable, "-c", "pass"], notify=[sys.executable, "-c", "pass"],
                          watch={"after_min": 100000, "notify_after_min": 100000})
         res = run(["watch", "--wake-cmd", json.dumps(argv), "--notify-cmd", json.dumps(notify),
                    "--after-min", "0", "--notify-after-min", "0"], self.base)
@@ -1508,7 +1514,7 @@ class WatchTests(Base):
         self.addCleanup(outside.cleanup)
         state = os.path.join(outside.name, "ledger.json")
         real = hashlib.sha256(read(SCRIPT).encode()).hexdigest()
-        args = ["watch", "--wake-cmd", json.dumps(wake), "--notify-cmd", json.dumps(["/usr/bin/true"]),
+        args = ["watch", "--wake-cmd", json.dumps(wake), "--notify-cmd", json.dumps([sys.executable, "-c", "pass"]),
                 "--after-min", "0", "--notify-after-min", "100", "--state", state,
                 "--expect-sha256", real]
         res = run(args, self.base)
@@ -1718,15 +1724,22 @@ class WatchTests(Base):
         # a claim the tool cannot make
         self.waiting_message(read=False)
         inbox = os.path.join(self.base, "proj", "mail", "agent-1", "in.jsonl")
-        os.chmod(inbox, 0)
+        if d.WINDOWS:
+            handle = d.fs.kernel.CreateFileW(inbox, 0x80000000, 0, None, 3, 0, None)
+        else:
+            os.chmod(inbox, 0)
         try:
             res = run(["watch"], self.base)
         finally:
-            os.chmod(inbox, 0o644)
+            if d.WINDOWS:
+                d.fs.kernel.CloseHandle(handle)
+            else:
+                os.chmod(inbox, 0o644)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn(f"dots: cannot read {inbox} (PermissionError); treated as no lines", res.stderr)
         self.assertNotIn("Traceback", res.stderr)
 
+    @unittest.skipIf(os.name == "nt", "POSIX named FIFO and nonblocking open semantics")
     def test_a_fifo_in_place_of_the_inbox_does_not_hang_watch_or_board(self):
         # a FIFO is neither mail nor a folder: opening one for reading blocks until a writer appears,
         # so the readers refuse it before the open. The timeout is the assertion: a hang fails here
@@ -1742,6 +1755,7 @@ class WatchTests(Base):
                       res.stderr)
         self.assertNotIn("Traceback", res.stderr)
 
+    @unittest.skipIf(os.name == "nt", "POSIX named FIFO and nonblocking open semantics")
     def test_a_fifo_in_place_of_the_ledger_still_rings(self):
         # the ledger is in the root's folder too: a FIFO there reads as an empty ledger, and an empty
         # ledger rings
@@ -2105,7 +2119,7 @@ class WatchTests(Base):
         self.assertIn("WATCH_SKIP DOT-A reason=fill_rewake", k3)
 
     def test_watch_lock_skips_overlap_and_idle_max_age_skips_ancient(self):
-        import fcntl
+        fcntl = d.fcntl
         lock_path = os.path.join(self.base, "watch", "state.json.lock")
         os.makedirs(os.path.dirname(lock_path), exist_ok=True)
         with open(lock_path, "a+") as fh:
@@ -2127,6 +2141,7 @@ class WatchTests(Base):
 
 class ReadWarningTests(unittest.TestCase):
     """A path that cannot be read is reported once, and once more if it breaks again after working."""
+    @unittest.skipIf(os.name == "nt", "POSIX named FIFO and nonblocking open semantics")
     def test_an_append_that_wins_the_race_is_refused_not_blocked(self):
         # the append side has the same gap: stat says file, then the FIFO lands before the open
         with tempfile.TemporaryDirectory() as tmp:
@@ -2164,6 +2179,7 @@ class ReadWarningTests(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(tmp)), ["in.jsonl", "out.jsonl"])   # still pipes
 
 
+    @unittest.skipIf(os.name == "nt", "POSIX named FIFO and nonblocking open semantics")
     def test_a_fifo_that_wins_the_race_is_refused_not_read(self):
         # regular() and the open are two syscalls, so the path can be swapped in between. The descriptor
         # is what decides: with regular() forced to say yes, a FIFO is still refused at once
@@ -2188,6 +2204,7 @@ class ReadWarningTests(unittest.TestCase):
                 d.regular = real
             self.assertIn("(not a regular file)", err.getvalue())
 
+    @unittest.skipIf(os.name == "nt", "POSIX named FIFO and nonblocking open semantics")
     def test_write_atomic_does_not_block_on_a_fifo_at_its_temp_name(self):
         # Legacy predictable temp names do not block or affect write_atomic; a FIFO at the actual
         # unpredictable temp name (or target path) still fails immediately with OSError (no hang).
@@ -2196,7 +2213,7 @@ class ReadWarningTests(unittest.TestCase):
             legacy_code = ("import os, sys; sys.path.insert(0, %r); import dots as d;"
                            " os.mkfifo(sys.argv[1] + '.tmp.' + str(os.getpid()));"
                            " d.write_atomic(sys.argv[1], 'x\\n')" % HERE)
-            p_ok = subprocess.run([sys.executable, "-c", legacy_code, target], capture_output=True, text=True,
+            p_ok = subprocess.run([sys.executable, "-c", legacy_code, target], capture_output=True, text=True, encoding="utf-8",
                                   timeout=10, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
             self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
             self.assertEqual(read(target), "x\n")
@@ -2206,7 +2223,7 @@ class ReadWarningTests(unittest.TestCase):
                          " d.secrets.token_hex = lambda n: '0' * (n * 2);"
                          " os.mkfifo(os.path.join(os.path.dirname(sys.argv[1]), '.state2.json.tmp.' + str(os.getpid()) + '.000000000000'));"
                          " d.write_atomic(sys.argv[1], 'x\\n')" % HERE)
-            p = subprocess.run([sys.executable, "-c", fifo_code, target2], capture_output=True, text=True,
+            p = subprocess.run([sys.executable, "-c", fifo_code, target2], capture_output=True, text=True, encoding="utf-8",
                                timeout=10, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)   # a block would time out instead
             self.assertTrue("FileExistsError" in p.stderr or "OSError" in p.stderr, p.stderr)
@@ -2216,7 +2233,7 @@ class ReadWarningTests(unittest.TestCase):
             os.mkfifo(target3)
             p3 = subprocess.run([sys.executable, "-c",
                                  "import sys; sys.path.insert(0, %r); import dots as d; d.write_atomic(sys.argv[1], 'x\\n')" % HERE,
-                                 target3], capture_output=True, text=True, timeout=10,
+                                 target3], capture_output=True, text=True, encoding="utf-8", timeout=10,
                                 env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
             self.assertEqual(p3.returncode, 1, p3.stdout + p3.stderr)
             self.assertIn("not a regular file", p3.stderr)
@@ -2337,23 +2354,23 @@ class InitTests(Base):
     def test_init_prints_the_export_line_for_a_base_that_is_not_the_default(self):
         home = tempfile.mkdtemp(dir=self._tmp.name)
         env = {k: v for k, v in os.environ.items() if k != "DOTS_OPS_BASE"}
-        env.update(HOME=home, PYTHONDONTWRITEBYTECODE="1")
+        env.update(HOME=home, USERPROFILE=home, PYTHONDONTWRITEBYTECODE="1")
         elsewhere = os.path.join(home, "shared")
         res = subprocess.run([sys.executable, SCRIPT, "init", "--yes", "--base", elsewhere, "--dot", "DOT-A"],
-                             env=env, capture_output=True, text=True, timeout=20)
+                             env=env, capture_output=True, text=True, encoding="utf-8", timeout=20)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn(f"INIT export DOTS_OPS_BASE={elsewhere}", res.stdout)
+        self.assertIn(f"INIT $env:DOTS_OPS_BASE='{elsewhere}'" if d.WINDOWS else f"INIT export DOTS_OPS_BASE={elsewhere}", res.stdout)
         # the default base prints no export line: nothing has to be set
         res = subprocess.run([sys.executable, SCRIPT, "init", "--yes", "--dot", "DOT-B"],
-                             env=env, capture_output=True, text=True, timeout=20)
+                             env=env, capture_output=True, text=True, encoding="utf-8", timeout=20)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn("INIT export", res.stdout)
     def test_init_and_board_resolve_the_same_base(self):
         home = tempfile.mkdtemp(dir=self._tmp.name)
         env = {k: v for k, v in os.environ.items() if k != "DOTS_OPS_BASE"}
-        env.update(HOME=home, PYTHONDONTWRITEBYTECODE="1")
+        env.update(HOME=home, USERPROFILE=home, PYTHONDONTWRITEBYTECODE="1")
         res = subprocess.run([sys.executable, SCRIPT, "init", "--yes", "--dot", "DOT-A"], env=env,
-                             capture_output=True, text=True, timeout=20)
+                             capture_output=True, text=True, encoding="utf-8", timeout=20)
         self.assertEqual(res.returncode, 0, res.stderr)
         base = os.path.join(home, ".dots-ops")
         self.assertIn(f"INIT base={base}", res.stdout)
@@ -2363,7 +2380,7 @@ class InitTests(Base):
         d.append_line(os.path.join(live, "agent-1.jsonl"),
                       {"t": d.now(), "agent": "agent-1", "role": "구현", "model": "m", "project": "proj",
                        "task": "issue 1", "state": "step", "host": "local", "note": "n", "evidence": "e"})
-        board = subprocess.run([sys.executable, SCRIPT, "board"], env=env, capture_output=True, text=True,
+        board = subprocess.run([sys.executable, SCRIPT, "board"], env=env, capture_output=True, text=True, encoding="utf-8",
                                timeout=20)
         self.assertEqual(board.returncode, 0, board.stderr)
         self.assertIn("DOT-A agent-1", board.stdout)
@@ -2407,7 +2424,7 @@ class InitTests(Base):
              "--role", "구현", "--model", "requested gpt-6.3-astra persistent; runtime does not display effective",
              "--note", "n", "--evidence", "e", "--goal", "g", "--doing", "d", "--next", "n"],
             env=dict(os.environ, DOTS_OPS_BASE=sub_base, DOTS_MODE="dots-only", PYTHONDONTWRITEBYTECODE="1"),
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
         )
         self.assertEqual(t_owner.returncode, 0, t_owner.stderr)
         self.assertNotIn("AGENT_RULES", t_owner.stdout)
@@ -2528,7 +2545,7 @@ class ScriptHijackTests(unittest.TestCase):
             os.makedirs(os.path.join(base, "live", "DOT-A"))
             env = dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1")
             res = subprocess.run([sys.executable, tool, "board"], env=env, capture_output=True,
-                                 text=True, timeout=20)
+                                 text=True, encoding="utf-8", timeout=20)
             self.assertNotEqual(res.returncode, 9, res.stdout + res.stderr)
             self.assertNotIn("HIJACKED", res.stdout + res.stderr)
 
@@ -2540,7 +2557,7 @@ class UpdateTests(unittest.TestCase):
     ASSETS = ["/SHA256SUMS", "/dots.py"]
 
     def setUp(self):
-        tmp_dir = tempfile.TemporaryDirectory(dir="/tmp")
+        tmp_dir = tempfile.TemporaryDirectory(dir=None if d.WINDOWS else "/tmp")
         self.addCleanup(tmp_dir.cleanup)
         tmp = pathlib.Path(tmp_dir.name)
         self.base = tmp / "shared"
@@ -2606,7 +2623,7 @@ class UpdateTests(unittest.TestCase):
         # set it for such a copy; it must not be what keeps these commands from asking.
         env.pop("DOTS_AUTO_UPDATE", None)
         return subprocess.run([sys.executable, str(script or self.script), *(args or ("inbox",))],
-                              input=stdin, capture_output=True, text=True, env=env, timeout=12)
+                              input=stdin, capture_output=True, text=True, encoding="utf-8", env=env, timeout=12)
 
     def assert_requests(self, *paths):
         self.assertEqual(self.requests, [(path, f"dotomation-dots.py/{d.VERSION}") for path in paths])
@@ -2639,7 +2656,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(updated.stderr, f"dots: updated {d.VERSION} -> {self.NEW} (backup {self.backup.name})\n")
         self.assertEqual(self.script.read_bytes(), self.replacement)
         self.assertTrue(link.is_symlink())
-        self.assertEqual(self.script.stat().st_mode & 0o777, 0o751)
+        self.assertEqual(self.script.stat().st_mode & 0o777, 0o666 if d.WINDOWS else 0o751)
         self.assertEqual(self.backup.read_bytes(), self.original)
         self.assert_requests(self.API, *self.ASSETS)
 
@@ -3306,7 +3323,7 @@ class LoopTests(Base):
             os.makedirs(outside_watch, exist_ok=True)
             base_sym = os.path.join(outer_tmp, "ops_sym")
             os.makedirs(base_sym, exist_ok=True)
-            os.symlink(outside_watch, os.path.join(base_sym, "watch"))
+            os.symlink(outside_watch, os.path.join(base_sym, "watch"), target_is_directory=True)
             w_sym = run(["watch", "--dot", "DOT-A"], base_sym)
             self.assertEqual(w_sym.returncode, 0, w_sym.stderr)
             self.assertIn("WATCH_ERROR lock OSError", w_sym.stdout)
@@ -3836,7 +3853,7 @@ class LoopTests(Base):
 
             # Symlinked anchor_dir and symlinked/hardlinked JSON files inside anchor_dir are rejected
             sym_anc = os.path.join(outer, "sym_anc")
-            os.symlink(anchor_dir, sym_anc)
+            os.symlink(anchor_dir, sym_anc, target_is_directory=True)
             w_sym_anc = run([
                 "watch", "--dot", "DOT-R",
                 "--recovery-script", rec_script, "--recovery-sha256", rec_sha,
@@ -4216,7 +4233,7 @@ elif req["op"] == "read":
         hook = prof.pop("run_after_read", None)
         if hook:
             import subprocess
-            p = subprocess.run(hook, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            p = subprocess.run(hook, capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL)
             st["after_read"] = {"rc": p.returncode, "out": p.stdout + p.stderr}
 elif "dot_id" in req and prof["dot"] != req["dot_id"]:
     out = {"op": "write", "status": "owner"}
@@ -4250,7 +4267,7 @@ PROFILE_B = "22222222-2222-4222-8222-222222222222"   # signed in to another acco
 
 def fake_aside(folder, profiles):
     """Write the stand-in and its state; return the env that points dots.py at it and keeps backups in `folder`."""
-    script = os.path.join(folder, "aside")
+    script = os.path.join(folder, "aside.py")
     with open(script, "w", encoding="utf-8") as fh:
         fh.write(f"#!{sys.executable}\n" + FAKE_ASIDE)
     os.chmod(script, 0o755)
@@ -4300,7 +4317,7 @@ def race_init_off(launch, base, env):
                 init = subprocess.Popen(
                     [sys.executable, SCRIPT, "init", "--yes", "--base", base, "--dot", "DOT-A", "--dot-rules", "DOT-A=off"],
                     env=dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1", **env),
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding="utf-8")
 
                 def pump():
                     with init.stderr:
@@ -4369,7 +4386,10 @@ class DotRulesTests(unittest.TestCase):
         self.assertEqual(self.text(PROFILE_B), "B's own")
         backup = re.search(r" backup=(\S+)", line).group(1)
         self.assertEqual(read(backup), own)
-        self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
+        if d.WINDOWS:
+            self.assertTrue(d.fs.is_private(backup))
+        else:
+            self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
         rerun = self.dot_rules()
         self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
         self.assertTrue(rerun.stdout.startswith("DOT_RULES DOT-A unchanged "), rerun.stdout)
@@ -4802,7 +4822,7 @@ class DotOwnerScriptTests(unittest.TestCase):
     def owner(self, *pages):
         script = (OWNER_HARNESS.replace("__REQ__", json.dumps({"home": d.DOT_HOME_URL, "dot_id": DOT_UUID}))
                   .replace("__PAGES__", json.dumps(pages)).replace("__OWNER__", d._DOT_JS_OWNER))
-        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=60)
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(res.returncode, 0, res.stderr)
         out = json.loads(res.stdout)
         self.assertEqual(out["gotos"], [d.DOT_HOME_URL])
@@ -4833,7 +4853,7 @@ class DotOwnerScriptTests(unittest.TestCase):
                 script = (WRITE_HARNESS.replace("__ACCOUNT__", json.dumps(account))
                           .replace("__SCRIPT__", "const REQ = " + json.dumps(req) + ";\n" + d._DOT_JS_FIELD
                                    + d._DOT_JS_OWNER + d._DOT_JS_WRITE))
-                res = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=60)
+                res = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=60)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 [result] = [json.loads(ln.split(" ", 1)[1]) for ln in res.stdout.splitlines()
                             if ln.startswith("DOT_RULES_RESULT ")]
@@ -4895,7 +4915,7 @@ class DotDoorbellScriptTests(unittest.TestCase):
         script = (DOORBELL_HARNESS.replace("__STATE__", json.dumps(state))
                   .replace("__SCRIPT__", "const REQ = " + json.dumps(req) + ";\n" + d._DOT_JS_FIELD
                            + d._DOT_JS_OWNER + d._DOT_JS_DOORBELL))
-        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=60)
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(res.returncode, 0, res.stderr)
         [result] = [json.loads(ln.split(" ", 1)[1]) for ln in res.stdout.splitlines()
                     if ln.startswith("DOT_RULES_RESULT ")]
@@ -5021,7 +5041,7 @@ class MemoryCaptureTests(Base):
         self.addCleanup(self._memory_tmp.cleanup)
         self.memory_dir = self._memory_tmp.name
         self.capture_path = os.path.join(self.memory_dir, "captured.jsonl")
-        self.writer = os.path.join(self.memory_dir, "fake-writer")
+        self.writer = os.path.join(self.memory_dir, "fake-writer.py")
         script = (
             "#!%s\n" % sys.executable
             + "import json, os, sys\n"
@@ -5144,19 +5164,19 @@ class MemoryCaptureTests(Base):
         os.makedirs(os.path.join(home, ".local", "bin"), exist_ok=True)
         os.makedirs(empty_home, exist_ok=True)
         env = {k: v for k, v in os.environ.items() if k != "OMATION_MEMORY_WRITER"}
-        env.update({"DOTS_OPS_BASE": self.base, "PYTHONDONTWRITEBYTECODE": "1", "HOME": empty_home})
+        env.update({"DOTS_OPS_BASE": self.base, "PYTHONDONTWRITEBYTECODE": "1", "HOME": empty_home, "USERPROFILE": empty_home})
         absent = subprocess.run([sys.executable, SCRIPT, "send", "proj", "agent-1", "note", "T-off"],
-                                input="no writer", env=env, capture_output=True, text=True, timeout=20)
+                                input="no writer", env=env, capture_output=True, text=True, encoding="utf-8", timeout=20)
         self.assertEqual(absent.returncode, 0, absent.stderr)
         self.assertEqual(absent.stderr, "")
         self.assertEqual(self.captured(), [])
 
-        installed = os.path.join(home, ".local", "bin", "omation-memory")
+        installed = os.path.join(home, ".local", "bin", "omation-memory.py" if os.name == "nt" else "omation-memory")
         shutil.copy(self.writer, installed)
         os.chmod(installed, 0o755)
-        env["HOME"] = home
+        env["USERPROFILE"] = env["HOME"] = home
         defaulted = subprocess.run([sys.executable, SCRIPT, "send", "proj", "agent-1", "note", "T-default"],
-                                   input="via default", env=env, capture_output=True, text=True, timeout=20)
+                                   input="via default", env=env, capture_output=True, text=True, encoding="utf-8", timeout=20)
         self.assertEqual(defaulted.returncode, 0, defaulted.stderr)
         self.assertEqual(defaulted.stderr, "")
         recs = self.captured()

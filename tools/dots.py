@@ -118,7 +118,7 @@ import sys
 if __name__ == "__main__" and sys.path:
     del sys.path[0]
 
-import argparse, contextlib, datetime, fcntl, glob, hashlib, hmac, json, math, os, pathlib, re, secrets, shlex, shutil, signal, socket, stat, subprocess, time, types
+import argparse, contextlib, datetime, glob, hashlib, hmac, json, math, os, pathlib, re, secrets, shlex, shutil, signal, socket, stat, subprocess, time, types
 import ast
 import tempfile
 import urllib.error
@@ -127,6 +127,550 @@ import urllib.request
 import warnings
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+# BEGIN WINDOWS SUPPORT (identical in all four standalone tools)
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    def _windows_support():
+        import ctypes as c
+        from ctypes import wintypes as w
+        import contextlib
+        import functools
+        import msvcrt
+        import os
+        import pathlib
+        import stat
+        import subprocess
+        import sys
+        import types
+        import time
+        import weakref
+
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        security = c.WinDLL("advapi32", use_last_error=True)
+        PTR = c.c_void_p
+        kernel.CreateFileW.restype = kernel.OpenProcess.restype = kernel.CreateJobObjectW.restype = PTR
+        kernel.GetCurrentProcess.restype = kernel.CreateToolhelp32Snapshot.restype = kernel.OpenThread.restype = PTR
+        kernel.LocalFree.argtypes = kernel.CloseHandle.argtypes = [PTR]
+
+
+        def check(result):
+            if not result:
+                raise c.WinError(c.get_last_error())
+            return result
+
+
+        @functools.lru_cache(None)
+        def user_sid():
+            token = PTR()
+            check(security.OpenProcessToken(PTR(kernel.GetCurrentProcess()), 8, c.byref(token)))
+            try:
+                size = w.DWORD()
+                security.GetTokenInformation(token, 1, None, 0, c.byref(size))
+                info = c.create_string_buffer(size.value)
+                check(security.GetTokenInformation(token, 1, info, len(info), c.byref(w.DWORD())))
+                return sid_string(PTR.from_buffer(info))
+            finally:
+                kernel.CloseHandle(token)
+
+
+        def sid_string(sid):
+            value = w.LPWSTR()
+            check(security.ConvertSidToStringSidW(sid, c.byref(value)))
+            try:
+                return value.value
+            finally:
+                kernel.LocalFree(value)
+
+
+        def acl_info(path):
+            owner, acl, descriptor = PTR(), PTR(), PTR()
+            error = security.GetNamedSecurityInfoW(os.fspath(path), 1, 5, c.byref(owner), None, c.byref(acl),
+                                                   None, c.byref(descriptor))
+            if error:
+                raise c.WinError(error)
+            try:
+                if sid_string(owner) != user_sid():
+                    raise PermissionError(f"owner mismatch: {path}")
+                if not acl or w.WORD.from_address(acl.value + 4).value != 1:
+                    return False
+                ace = PTR()
+                check(security.GetAce(acl, 0, c.byref(ace)))
+                return (c.c_byte.from_address(ace.value).value == 0
+                        and sid_string(PTR(ace.value + 8)) == user_sid()
+                        and w.DWORD.from_address(ace.value + 4).value == 0x1F01FF
+                        and (not os.path.isdir(path) or c.c_byte.from_address(ace.value + 1).value & 3 == 3))
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def is_private(path):
+            try:
+                validate_path(path)
+                return acl_info(path)
+            except OSError:
+                return False
+
+
+        def protect(path):
+            """Install a protected DACL with one full-control ACE for the current user."""
+            validate_path(path)
+            if acl_info(path):
+                return
+            flags = "OICI" if os.path.isdir(path) else ""
+            descriptor, acl = PTR(), PTR()
+            sddl = f"D:P(A;{flags};FA;;;{user_sid()})"
+            check(security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, c.byref(descriptor), None))
+            try:
+                check(security.GetSecurityDescriptorDacl(descriptor, c.byref(w.BOOL()), c.byref(acl), c.byref(w.BOOL())))
+                error = security.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, acl, None)
+                if error:
+                    raise c.WinError(error)
+            finally:
+                kernel.LocalFree(descriptor)
+            if not acl_info(path):
+                raise PermissionError(f"cannot secure {path}")
+
+
+        def validate_path(path):
+            p = pathlib.Path(path).absolute()
+            if len(p.drive) != 2:
+                raise ValueError("expected a local drive")
+            for entry in (*reversed(p.parents), p):
+                if entry.name and reserved_name(entry.name):
+                    raise ValueError(f"invalid Windows path: {entry}")
+                try:
+                    st = os.lstat(entry)
+                except FileNotFoundError:
+                    break
+                if st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise OSError(f"refusing symlink or reparse point: {entry}")
+
+
+        # Directory handles omit FILE_SHARE_DELETE so a traversed directory cannot be renamed.
+        O_DIRECTORY = 1 << 28
+        O_NONBLOCK = 0
+
+
+        def at(path, dir_fd):
+            if dir_fd is None:
+                return os.fspath(path)
+            if not path or reserved_name(path) or any(ch in path for ch in "\\/"):
+                raise ValueError(f"invalid child name: {path}")
+            buf = c.create_unicode_buffer(32768)
+            check(kernel.GetFinalPathNameByHandleW(PTR(msvcrt.get_osfhandle(dir_fd)), buf, len(buf), 0))
+            return os.path.join(buf.value[4:], path)
+
+
+        class SecurityAttributes(c.Structure):
+            _fields_ = [("length", w.DWORD), ("descriptor", PTR), ("inherit", w.BOOL)]
+
+
+        @contextlib.contextmanager
+        def private_attributes(directory=False):
+            sid = user_sid()
+            descriptor = PTR()
+            sddl = f"O:{sid}D:P(A;{'OICI' if directory else ''};FA;;;{sid})"
+            check(security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, c.byref(descriptor), None))
+            try:
+                yield c.byref(SecurityAttributes(c.sizeof(SecurityAttributes), descriptor, False))
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def private_dir(path):
+            validate_path(path)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with private_attributes(directory=True) as attrs:
+                if not kernel.CreateDirectoryW(path, attrs):
+                    if c.get_last_error() != 183 or not os.path.isdir(path):
+                        raise c.WinError(c.get_last_error())
+            protect(path)
+
+
+        def open(path, flags, mode=0o777, *, dir_fd=None):
+            path = at(path, dir_fd)
+            validate_path(path)
+            directory = bool(flags & O_DIRECTORY)
+            private = bool(flags & os.O_CREAT) and mode == 0o600
+            access = 0x80 if directory else 0x80000000  # FILE_READ_ATTRIBUTES or GENERIC_READ
+            if flags & os.O_RDWR:
+                access |= 0x40000000
+            elif flags & os.O_WRONLY:
+                access = 0x40000000
+            creation = (1 if flags & os.O_EXCL else 4) if flags & os.O_CREAT else 3
+            attributes = 0x00200000 | (0x02000000 if directory else 0)  # OPEN_REPARSE_POINT, BACKUP_SEMANTICS
+            with (private_attributes() if private else contextlib.nullcontext()) as attrs:
+                handle = kernel.CreateFileW(path, access, 3, attrs, creation, attributes, None)
+                if handle == PTR(-1).value:
+                    raise c.WinError(c.get_last_error())
+            try:
+                tag = (w.DWORD * 2)()
+                check(kernel.GetFileInformationByHandleEx(PTR(handle), 9, tag, c.sizeof(tag)))
+                if tag[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise OSError(f"refusing reparse point: {path}")
+                if directory != bool(tag[0] & stat.FILE_ATTRIBUTE_DIRECTORY):
+                    raise OSError(f"wrong file type: {path}")
+                fd = msvcrt.open_osfhandle(handle, os.O_BINARY | (flags & (os.O_RDWR | os.O_WRONLY | os.O_APPEND)))
+            except BaseException:
+                kernel.CloseHandle(handle)
+                raise
+            try:
+                held = os.fstat(fd)
+                if not os.path.samestat(held, os.lstat(path)):
+                    raise OSError(f"file changed during open: {path}")
+                if not directory and flags & (os.O_RDWR | os.O_WRONLY):
+                    if held.st_nlink != 1:
+                        raise OSError(f"refusing hardlink: {path}")
+                    if private:
+                        protect(path)
+                    elif flags & os.O_CREAT:
+                        acl_info(path)  # Also reject an append to a file owned by another user.
+                return fd
+            except BaseException:
+                os.close(fd)
+                raise
+
+
+        def lstat(path, *, dir_fd=None):
+            target = at(path, dir_fd)
+            validate_path(target)
+            return os.lstat(target)
+
+
+        def mkdir(path, mode, *, dir_fd):
+            os.mkdir(at(path, dir_fd), mode)
+
+
+        def unlink(path, *, dir_fd):
+            os.unlink(at(path, dir_fd))
+
+
+        def replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+            src, dst = at(src, src_dir_fd), at(dst, dst_dir_fd)
+            validate_path(src)
+            validate_path(dst)
+            for attempt in range(10):
+                try:
+                    return os.replace(src, dst)
+                except PermissionError as exc:
+                    if exc.winerror not in (5, 32) or attempt == 9:
+                        raise
+                    time.sleep(0.01)
+
+
+        LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+
+
+        def flock(file, operation):
+            fd = file if isinstance(file, int) else file.fileno()
+            handle = PTR(msvcrt.get_osfhandle(fd))
+            # Reserve a byte beyond EOF. Windows locks would otherwise block ordinary readers.
+            class Overlapped(c.Structure):
+                _fields_ = [("internal", PTR), ("high", PTR), ("offset", w.DWORD),
+                            ("offset_high", w.DWORD), ("event", PTR)]
+
+            overlapped = c.byref(Overlapped(offset_high=1 << 28))
+            if operation == LOCK_UN:
+                check(kernel.UnlockFileEx(handle, 0, 1, 0, overlapped))
+            elif not kernel.LockFileEx(handle, 3, 0, 1, 0, overlapped):
+                if c.get_last_error() == 33:
+                    raise BlockingIOError("file busy")
+                raise c.WinError(c.get_last_error())
+
+
+        def pid_alive(pid):
+            if not 0 < pid <= 0xffffffff:
+                return False
+            handle = kernel.OpenProcess(0x100000, False, pid)
+            if not handle:
+                return c.get_last_error() == 5
+            try:
+                return kernel.WaitForSingleObject(PTR(handle), 0) == 258
+            finally:
+                kernel.CloseHandle(handle)
+
+
+        def probe_pid(pid):
+            if not pid_alive(pid):
+                raise ProcessLookupError(pid)
+
+
+        class JobLimits(c.Structure):
+            _fields_ = [("process_time", c.c_longlong), ("job_time", c.c_longlong), ("flags", w.DWORD),
+                        ("min_ws", c.c_size_t), ("max_ws", c.c_size_t), ("active", w.DWORD),
+                        ("affinity", c.c_size_t), ("priority", w.DWORD), ("scheduling", w.DWORD),
+                        ("io_counters", c.c_ulonglong * 6), ("memory_limits", c.c_size_t * 4)]
+
+
+        def resume_child(pid):
+            # Popen closes the initial thread handle. A suspended process has only its initial thread.
+            class ThreadEntry(c.Structure):
+                _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("tid", w.DWORD), ("pid", w.DWORD),
+                            ("priority", w.LONG), ("delta", w.LONG), ("flags", w.DWORD)]
+
+            snapshot = PTR(kernel.CreateToolhelp32Snapshot(4, 0))
+            if snapshot.value == PTR(-1).value:
+                raise c.WinError(c.get_last_error())
+            try:
+                entry = ThreadEntry(c.sizeof(ThreadEntry))
+                check(kernel.Thread32First(snapshot, c.byref(entry)))
+                while entry.pid != pid:
+                    check(kernel.Thread32Next(snapshot, c.byref(entry)))
+                thread = PTR(check(kernel.OpenThread(2, False, entry.tid)))
+                try:
+                    if kernel.ResumeThread(thread) == -1:
+                        raise c.WinError(c.get_last_error())
+                finally:
+                    kernel.CloseHandle(thread)
+            finally:
+                kernel.CloseHandle(snapshot)
+
+
+        class GroupProcess(subprocess.Popen):
+            """Assign the suspended child to a kill-on-close job before it can spawn descendants."""
+            def __init__(self, *args, **kwargs):
+                self.job = PTR(check(kernel.CreateJobObjectW(None, None)))
+                self._close_job = weakref.finalize(self, kernel.CloseHandle, self.job)
+                limits = JobLimits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                check(kernel.SetInformationJobObject(self.job, 9, c.byref(limits), c.sizeof(limits)))
+                super().__init__(*args, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | 4, **kwargs)
+                try:
+                    check(kernel.AssignProcessToJobObject(self.job, PTR(int(self._handle))))
+                    resume_child(self.pid)
+                except BaseException:
+                    self.kill()
+                    self.wait()
+                    raise
+
+            def kill_tree(self):
+                if self._close_job.alive:
+                    check(kernel.TerminateJobObject(self.job, 1))
+
+            def close_tree(self):
+                self._close_job()
+
+
+        def run_locked(args, *, pass_fds, env, **kwargs):
+            with contextlib.ExitStack() as stack:
+                if pass_fds:
+                    handle = msvcrt.get_osfhandle(pass_fds[-1])
+                    os.set_handle_inheritable(handle, True)
+                    stack.callback(os.set_handle_inheritable, handle, False)
+                    env["DOTS_RULES_LOCK_FD"] = str(handle)
+                    kwargs["startupinfo"] = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+                return subprocess.run(args, env=env, **kwargs)
+
+
+        @functools.lru_cache(None)
+        def inherited_fd(handle):
+            return msvcrt.open_osfhandle(handle, os.O_RDWR)
+
+
+        def process_table():
+            class Entry(c.Structure):
+                _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD), ("heap", PTR),
+                            ("module", w.DWORD), ("threads", w.DWORD), ("parent", w.DWORD),
+                            ("priority", w.LONG), ("flags", w.DWORD), ("name", w.WCHAR * 260)]
+
+            snapshot = PTR(kernel.CreateToolhelp32Snapshot(2, 0))
+            if snapshot.value == PTR(-1).value:
+                raise c.WinError(c.get_last_error())
+            try:
+                entry = Entry(c.sizeof(Entry))
+                check(kernel.Process32FirstW(snapshot, c.byref(entry)))
+                children = {}
+                seen = set()
+                while True:
+                    seen.add(entry.pid)
+                    name = entry.name.removesuffix(".exe")
+                    children.setdefault(entry.parent, []).append((entry.pid, name))
+                    if not kernel.Process32NextW(snapshot, c.byref(entry)):
+                        if c.get_last_error() != 18:
+                            raise c.WinError(c.get_last_error())
+                        return children, seen
+            finally:
+                kernel.CloseHandle(snapshot)
+
+
+        def process_birth(pid):
+            handle = PTR(check(kernel.OpenProcess(0x1000, False, pid)))
+            try:
+                times = [c.c_ulonglong() for _ in range(4)]
+                check(kernel.GetProcessTimes(handle, *(c.byref(t) for t in times)))
+                return times[0].value
+            finally:
+                kernel.CloseHandle(handle)
+
+
+        def split_command(command):
+            count = c.c_int()
+            parse = c.windll.shell32.CommandLineToArgvW
+            parse.restype = c.POINTER(w.LPWSTR)
+            argv = check(parse(command, c.byref(count)))
+            try:
+                return argv[:count.value]
+            finally:
+                kernel.LocalFree(argv)
+
+
+        def interruptible(call):
+            """Service console signals on the CLI thread while Winsock blocks in a long poll."""
+            from concurrent.futures import Future
+            import threading
+
+            def invoke(*args, **kwargs):
+                future = Future()
+
+                def run():
+                    try:
+                        future.set_result(call(*args, **kwargs))
+                    except BaseException as exc:
+                        future.set_exception(exc)
+
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                while thread.is_alive():
+                    thread.join(0.1)
+                return future.result()
+
+            return invoke
+
+
+        def rules_lock(path, timeout):
+            """One open file description, shared only via an inherited duplicate handle."""
+            validate_path(path)
+            deadline = time.monotonic() + timeout
+            waited = False
+            while True:
+                handle = kernel.CreateFileW(path, 0xC0000000, 0, None, 4, 0x00200000, None)
+                if handle != PTR(-1).value:
+                    fd = msvcrt.open_osfhandle(handle, os.O_RDWR)
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                        os.close(fd)
+                        raise OSError("unsafe dot-rules lock")
+                    return fd
+                if c.get_last_error() != 32 or time.monotonic() >= deadline:
+                    raise c.WinError(c.get_last_error())
+                if not waited:
+                    print(f"LOCK_WAIT {path}: another dot-rules run or init holds it", file=sys.stderr, flush=True)
+                    waited = True
+                time.sleep(0.05)
+
+
+        def inherited_rules_lock(handle, path):
+            buf = c.create_unicode_buffer(32768)
+            check(kernel.GetFinalPathNameByHandleW(PTR(handle), buf, len(buf), 0))
+            if os.path.normcase(buf.value[4:]) != os.path.normcase(os.path.abspath(path)):
+                raise OSError("inherited lock path mismatch")
+            # FileAccessInformation distinguishes a shared attributes-only handle from the writer.
+            access = w.DWORD()
+            status = (PTR * 2)()
+            result = c.WinDLL("ntdll").NtQueryInformationFile(PTR(handle), c.byref(status), c.byref(access), 4, 8)
+            if result != 0 or access.value & 3 != 3:
+                raise OSError("inherited lock requires file read and write access")
+            return inherited_fd(handle)
+
+
+        def copy_acl(source, destination):
+            acl, descriptor = PTR(), PTR()
+            error = security.GetNamedSecurityInfoW(os.fspath(source), 1, 4, None, None, c.byref(acl), None, c.byref(descriptor))
+            if error:
+                raise c.WinError(error)
+            try:
+                if not acl:
+                    raise PermissionError("missing file DACL")
+                error = security.SetNamedSecurityInfoW(os.fspath(destination), 1, 0x80000004, None, None, acl, None)
+                if error:
+                    raise c.WinError(error)
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def check_hook_parent(path, *, ancestor=False):
+            # Windows volume roots can belong to TrustedInstaller.
+            trusted = {user_sid(), "S-1-5-18", "S-1-5-32-544"}
+            sid, domain = c.create_string_buffer(68), c.create_unicode_buffer(256)
+            if security.LookupAccountNameW(None, r"NT SERVICE\TrustedInstaller", sid, c.byref(w.DWORD(len(sid))),
+                                           domain, c.byref(w.DWORD(len(domain))), c.byref(w.DWORD())):
+                trusted.add(sid_string(sid))
+            # Ancestors can allow sibling creation but must not allow path replacement.
+            unsafe = 0x500D0040 if ancestor else 0x500D0156
+            owner, acl, descriptor = PTR(), PTR(), PTR()
+            error = security.GetNamedSecurityInfoW(path, 1, 5, c.byref(owner), None, c.byref(acl), None, c.byref(descriptor))
+            if error:
+                raise c.WinError(error)
+            try:
+                if not acl or sid_string(owner) not in trusted:
+                    raise PermissionError("untrusted hook folder owner or DACL")
+                for index in range(w.WORD.from_address(acl.value + 4).value):
+                    ace = PTR()
+                    check(security.GetAce(acl, index, c.byref(ace)))
+                    kind = c.c_byte.from_address(ace.value).value
+                    if kind == 1 or c.c_byte.from_address(ace.value + 1).value & 8:  # deny or inherit-only
+                        continue
+                    if kind != 0 or (w.DWORD.from_address(ace.value + 4).value & unsafe
+                                     and sid_string(PTR(ace.value + 8)) not in trusted | {"S-1-3-4"}):
+                        raise PermissionError(f"untrusted write access to hook folder {path}")
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def reserved_name(name):
+            if name.endswith((" ", ".")) or any(ord(ch) < 32 or ch in ':*?"<>|' for ch in name):
+                return True
+            if hasattr(os.path, "isreserved"):
+                return os.path.isreserved(name)
+            return name.endswith((" ", ".")) or pathlib.PureWindowsPath(name).is_reserved()
+
+
+        def powershell_quote(value):
+            value = os.fspath(value)
+            # Windows PowerShell treats smart quotes as delimiters too. Keep control characters on one line.
+            if any(ord(ch) < 32 or ch in '"‘’‚‛' for ch in value):
+                import base64
+                data = base64.b64encode(value.encode()).decode("ascii")
+                return f"([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{data}')))"
+            return "'" + value.replace("'", "''") + "'"
+
+        return types.SimpleNamespace(**locals())
+
+    fs = fcntl = _windows_support()
+    if __name__ == "__main__":
+        for _stream in (sys.stdin, sys.stdout, sys.stderr):
+            if _stream is not None:
+                _stream.reconfigure(encoding="utf-8", newline="\n")
+else:
+    import fcntl
+    fs = os
+# END WINDOWS SUPPORT
+
+
+def _shell_quote(value):
+    return fs.powershell_quote(value) if WINDOWS else shlex.quote(value)
+
+
+def _python_command(script):
+    if WINDOWS:
+        return f"& {_shell_quote(sys.executable)} -B {_shell_quote(script)}"
+    return f"python3 {shlex.quote(script)}"
+
+
+def _is_link(path):
+    if WINDOWS:
+        try:
+            return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        except FileNotFoundError:
+            return False
+    return os.path.islink(path)
+
+
+def _ops_env(base):
+    if WINDOWS:
+        return f"$env:DOTS_OPS_BASE={_shell_quote(base)}; "
+    return f"DOTS_OPS_BASE={_shell_quote(base)} "
+
 
 VERSION = "1.8.0"
 DOTOMATION_REPO_URL = "https://github.com/remorser58/Dotomation"
@@ -467,7 +1011,10 @@ def aside_bin() -> Optional[str]:
     """The Aside CLI: $DOTS_ASIDE when set (empty or missing means none here), else `aside` on PATH, else
     ~/.local/bin/aside. Never read from dots.json, which the dot root can write."""
     env = os.environ.get("DOTS_ASIDE")
-    for cand in ([env] if env is not None else [shutil.which("aside"), os.path.expanduser("~/.local/bin/aside")]):
+    candidates = [shutil.which("aside"), os.path.expanduser("~/.local/bin/aside")]
+    if WINDOWS and os.environ.get("LOCALAPPDATA"):
+        candidates.append(os.path.join(os.environ["LOCALAPPDATA"], "Aside", "CLI", "current", "aside.exe"))
+    for cand in ([env] if env is not None else candidates):
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
     return None
@@ -476,7 +1023,7 @@ def aside_bin() -> Optional[str]:
 def _aside_run(aside: str, args: List[str], script: Optional[str] = None) -> Tuple[int, str, str]:
     """(exit code, stdout, first stderr line) of one Aside CLI call."""
     try:
-        p = subprocess.run([aside, *args], input=script, stdin=None if script is not None else subprocess.DEVNULL,
+        p = subprocess.run(([sys.executable, aside] if WINDOWS and aside.endswith(".py") else [aside]) + list(args), input=script, stdin=None if script is not None else subprocess.DEVNULL,
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=ASIDE_TIMEOUT)
     except subprocess.TimeoutExpired:
         return 124, "", f"no answer in {ASIDE_TIMEOUT}s"
@@ -525,9 +1072,9 @@ def _dot_rules_folder() -> str:
     folder = dot_rules_dir()
     os.makedirs(folder, mode=0o700, exist_ok=True)
     st = os.lstat(folder)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+    if not stat.S_ISDIR(st.st_mode) or (not WINDOWS and st.st_uid != os.geteuid()):
         raise OSError(f"{folder} is not a folder of this user")
-    os.chmod(folder, 0o700)
+    fs.protect(folder) if WINDOWS else os.chmod(folder, 0o700)
     return folder
 
 
@@ -547,8 +1094,10 @@ def _inherited_lock(path: str) -> Optional[int]:
     raw = os.environ.get(DOTS_RULES_LOCK_FD, "")
     if not raw.isdigit():
         return None
-    fd = int(raw)
     try:
+        if WINDOWS:
+            return fs.inherited_rules_lock(int(raw), path)
+        fd = int(raw)
         held, here = os.fstat(fd), os.lstat(path)
         if not stat.S_ISREG(held.st_mode) or (held.st_dev, held.st_ino) != (here.st_dev, here.st_ino):
             return None
@@ -569,10 +1118,17 @@ def dot_rules_lock(base: str) -> Iterator[int]:
     if fd is not None:
         yield fd   # the launcher's: it stays open and locked until the launcher lets go
         return
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    if WINDOWS:
+        fd = fs.rules_lock(path, ASIDE_TIMEOUT + 30)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+        return
+    fd = fs.open(path, os.O_RDWR | os.O_CREAT | fs.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+        if not stat.S_ISREG(st.st_mode) or (not WINDOWS and st.st_uid != os.geteuid()):
             raise OSError(f"{path} is not a regular file of this user")
         deadline = time.monotonic() + ASIDE_TIMEOUT + 30
         waited = False
@@ -614,7 +1170,7 @@ def _backup_dot_text(dot: str, text: str) -> str:
     folder = _dot_rules_folder()
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     path = os.path.join(folder, f"{dot}-{stamp}.txt")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd = fs.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
     return path
@@ -628,14 +1184,14 @@ def _dot_reach(d: Dict[str, Any], res: Dict[str, Any], rerun: str, ctx: Dict[str
     """The connected Aside profiles that may own dot `d` (its pinned profile, else every connected one), or None
     once `res` names the one action a person must take. `ctx` keeps the Aside CLI and its profile list across dots."""
     dot, url, pinned = d["id"], d.get("url"), d.get("aside_profile")
-    script = shlex.quote(os.path.abspath(__file__))
+    script = os.path.abspath(__file__)
     if not (isinstance(url, str) and DOT_URL.fullmatch(url)):
         _dot_action(res, "no_link", "dots.json has no chat link for this dot",
-                    f"run `python3 {script} init --yes --dot-url {dot}=https://chatgpt.com/dots/<id>` with the dot's link")
+                    f"run `{_python_command(script)} init --yes --dot-url {dot}=https://chatgpt.com/dots/<id>` with the dot's link")
         return None
     if pinned is not None and not (isinstance(pinned, str) and ASIDE_PROFILE.fullmatch(pinned)):
         _dot_action(res, "bad_profile", "aside_profile is not an Aside profile id",
-                    f"run `python3 {script} init --yes --aside-profile {dot}=<id from aside host profiles>`")
+                    f"run `{_python_command(script)} init --yes --aside-profile {dot}=<id from aside host profiles>`")
         return None
     if "aside" not in ctx:
         ctx["aside"] = aside_bin() or ""
@@ -741,7 +1297,7 @@ def sync_dot_rules(dots: List[Dict[str, Any]], check: bool = False, base: Option
     base = BASE if base is None else base
     cfg = load_json(os.path.join(base, "dots.json")) or {}
     block = dot_rules_block()
-    script = shlex.quote(os.path.abspath(__file__))
+    script = os.path.abspath(__file__)
     ctx: Dict[str, Any] = {}
     results = []
     for d in dots:
@@ -753,7 +1309,7 @@ def sync_dot_rules(dots: List[Dict[str, Any]], check: bool = False, base: Option
             res["state"] = "off"
             results.append(res)
             continue
-        rerun = f"python3 {script} dot-rules --dot {d['id']}"
+        rerun = f"{_python_command(script)} dot-rules --dot {d['id']}"
         candidates = _dot_reach(d, res, rerun, ctx)
         if candidates is not None:
             _sync_dot(res, ctx["aside"], candidates, d, check, rerun, base)
@@ -859,12 +1415,12 @@ def read_dot_usage(dots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Read each dot's usage page through the Aside profile its link opens. One result per dot, with `state`
     limit (a plan limit at 0% and no credits), ok, or action (the page could not be read; one reason and one
     action), and `line`, the one line to print."""
-    script = shlex.quote(os.path.abspath(__file__))
+    script = os.path.abspath(__file__)
     ctx: Dict[str, Any] = {}
     results = []
     for d in dots:
         res = {"dot": d["id"]}
-        rerun = f"python3 {script} dot-usage --dot {d['id']}"
+        rerun = f"{_python_command(script)} dot-usage --dot {d['id']}"
         candidates = _dot_reach(d, res, rerun, ctx)
         found = None if candidates is None else _owner_page(
             res, ctx["aside"], candidates,
@@ -884,14 +1440,14 @@ def dot_usage_command(a) -> int:
     if not want:
         die("no dots in dots.json; run `dots.py init --dot ID --dot-url ID=LINK` first")
     read = {r["dot"]: r for r in read_dot_usage([dots[w] for w in want if w in dots])}
-    script = shlex.quote(os.path.abspath(__file__))
+    script = os.path.abspath(__file__)
     results = []
     for w in want:
         res = read.get(w)
         if res is None:
             res = {"dot": w}
             _dot_action(res, "not_configured", "this dot is not in dots.json",
-                        f"run `python3 {script} init --yes --dot {w} --dot-url {w}=https://chatgpt.com/dots/<id>`")
+                        f"run `{_python_command(script)} init --yes --dot {w} --dot-url {w}=https://chatgpt.com/dots/<id>`")
             res["line"] = f"DOT_USAGE {w} unreadable: {res['reason']}; action: {res['action']}"
         results.append(res)
     if a.json:
@@ -969,13 +1525,13 @@ def dot_doorbell_command(a) -> int:
     """Put a subdots doorbell into the dot's chat once, through the Aside profile signed in to the dot's account."""
     text, mid = _doorbell_input(a.file)
     dot = token("dot", a.dot)
-    script = shlex.quote(os.path.abspath(__file__))
-    rerun = f"python3 {script} dot-doorbell --dot {dot} --file {shlex.quote(a.file)}{' --check' if a.check else ''}"
+    script = os.path.abspath(__file__)
+    rerun = f"{_python_command(script)} dot-doorbell --dot {dot} --file {_shell_quote(a.file)}{' --check' if a.check else ''}"
     res: Dict[str, Any] = {"dot": dot, "id": mid}
     d = next((x for x in configured(config(), "dots") if x.get("id") == dot), None)
     if d is None:
         _dot_action(res, "not_configured", "this dot is not in dots.json",
-                    f"run `python3 {script} init --yes --dot {dot} --dot-url {dot}=https://chatgpt.com/dots/<id>`")
+                    f"run `{_python_command(script)} init --yes --dot {dot} --dot-url {dot}=https://chatgpt.com/dots/<id>`")
     else:
         ctx: Dict[str, Any] = {}
         candidates = _dot_reach(d, res, rerun, ctx)
@@ -1026,7 +1582,7 @@ def dot_rules_after_install(base: str, stream, updated_script: Optional[pathlib.
         for line in dot_rules_lines(sync_dot_rules(dots, base=base)):
             print(line, file=stream, flush=True)
         return
-    rerun = f"run `python3 {shlex.quote(str(updated_script))} dot-rules`"
+    rerun = f"run `{_python_command(str(updated_script))} dot-rules`"
     with contextlib.ExitStack() as held:
         try:
             lock_fd = held.enter_context(dot_rules_lock(base))
@@ -1047,7 +1603,7 @@ def dot_rules_after_install(base: str, stream, updated_script: Optional[pathlib.
         for x in dots:
             args += ["--dot", x["id"]]
         try:
-            p = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            p = (fs.run_locked if WINDOWS else subprocess.run)(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                stdin=subprocess.DEVNULL, timeout=1800, pass_fds=(lock_fd,),
                                env=dict(os.environ, DOTS_OPS_BASE=base, **{DOTS_RULES_LOCK_FD: str(lock_fd)}))
             lines = p.stdout.splitlines()
@@ -1228,6 +1784,12 @@ MAX_JSON_BYTES = 1024 * 1024
 MAX_MARKER_BYTES = 4096
 LOCK_TIMEOUT_S = 5.0
 RESERVED_OPS_DIRS = ("live", "memory", "listen", "watch", "loops")
+
+
+def _reserved_project(name):
+    return (name.lower() if WINDOWS else name) in RESERVED_OPS_DIRS
+
+
 _TERM_CTRL_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x9b]"
 )
@@ -1259,6 +1821,8 @@ def _check_no_symlink_under(base, path):
     """Refuse any symlink along segments strictly below `base` so root cannot redirect writes outside BASE."""
     base_abs = os.path.abspath(base)
     target_abs = os.path.abspath(path)
+    if WINDOWS:
+        fs.validate_path(target_abs)
     try:
         rel = os.path.relpath(target_abs, base_abs)
     except ValueError:
@@ -1282,10 +1846,10 @@ def default_base():
     env = os.environ.get("DOTS_OPS_BASE")
     if env:
         return os.path.expanduser(env)
-    return os.path.expanduser("~/.dots-ops")
+    return os.path.join(os.path.expanduser("~"), ".dots-ops")
 
 BASE = default_base()
-TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z" if WINDOWS else r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 ID = re.compile(r"^m-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}\Z")
 RFC3339 = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
                      r"(\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$")
@@ -1316,7 +1880,7 @@ POLL_S = 1.0        # wait's mailbox poll; a message lands within about a second
 WAKE_TIMEOUT = 25   # one wake command, once, never retried; under the connector's 30 s exec yield
 LISTEN_MAX_S = 86400  # a listen marker that claims a longer wait than this is not evidence of a waiter
 LISTEN_SLACK_S = 3600  # the reader's clock may lag the waiter's, so that cap is judged with slack
-SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+SIGNALS = (signal.SIGTERM, signal.SIGBREAK if WINDOWS else signal.SIGHUP, signal.SIGINT)
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}(?:PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}(?:PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
 _PEM_HEADER_LINE_RE = re.compile(r"^[ \t]*[A-Za-z0-9-]+:[ \t][^\r\n]*[ \t]*$")
@@ -1480,7 +2044,7 @@ def block(name, value):
     return value.strip("\r\n")
 
 def token(name, value):
-    if not isinstance(value, str) or not TOKEN.fullmatch(value):
+    if not isinstance(value, str) or not TOKEN.fullmatch(value) or (WINDOWS and fs.reserved_name(value)):
         die(f"bad {name} {value!r}")
     return value
 
@@ -1530,7 +2094,7 @@ def open_raw(path):
         return None
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | nofollow)
+        fd = fs.open(path, os.O_RDONLY | fs.O_NONBLOCK | nofollow)
     except FileNotFoundError:
         READ_WARNED.discard(path)
         return None
@@ -1717,7 +2281,7 @@ def mailboxes(agent):
     token("agent", agent)
     return sorted(
         d for d in base_glob("*", "mail", glob.escape(agent))
-        if os.path.isdir(d) and project_of(d) not in RESERVED_OPS_DIRS
+        if os.path.isdir(d) and not _reserved_project(project_of(d))
     )
 
 def answered_ids(outbox):
@@ -1762,8 +2326,8 @@ def _open_parent_dir_nofollow(parent):
     d = parent or "."
     _check_no_symlink_under(BASE, d)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    o_dir = getattr(os, "O_DIRECTORY", 0)
-    dfd = os.open(d, os.O_RDONLY | o_dir | nofollow | os.O_NONBLOCK)
+    o_dir = getattr(fs, "O_DIRECTORY", 0)
+    dfd = fs.open(d, os.O_RDONLY | o_dir | nofollow | fs.O_NONBLOCK)
     try:
         if not stat.S_ISDIR(os.fstat(dfd).st_mode):
             raise OSError(f"{d} is not a directory")
@@ -1794,37 +2358,37 @@ def write_atomic(path, data):
     tmp_name = f".{filename}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
     try:
         try:
-            st = os.lstat(filename, dir_fd=dfd)
+            st = fs.lstat(filename, dir_fd=dfd)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 raise OSError(f"{abs_path} is not a regular file")
         except FileNotFoundError:
             pass
-        fd = os.open(
+        fd = fs.open(
             tmp_name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | os.O_NONBLOCK,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | fs.O_NONBLOCK,
             0o666,
             dir_fd=dfd,
         )
         opened = False
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 opened = True
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
             try:
-                st = os.lstat(filename, dir_fd=dfd)
+                st = fs.lstat(filename, dir_fd=dfd)
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                     raise OSError(f"{abs_path} is not a regular file")
             except FileNotFoundError:
                 pass
-            os.replace(tmp_name, filename, src_dir_fd=dfd, dst_dir_fd=dfd)
+            fs.replace(tmp_name, filename, src_dir_fd=dfd, dst_dir_fd=dfd)
         except BaseException:
             if not opened:
                 with contextlib.suppress(OSError):
                     os.close(fd)
             with contextlib.suppress(OSError):
-                os.unlink(tmp_name, dir_fd=dfd)
+                fs.unlink(tmp_name, dir_fd=dfd)
             raise
     finally:
         with contextlib.suppress(OSError):
@@ -1844,15 +2408,15 @@ def append_fd(path):
         die(f"cannot append to {path}: {exc.strerror or exc}")
     try:
         try:
-            st = os.lstat(filename, dir_fd=dfd)
+            st = fs.lstat(filename, dir_fd=dfd)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
                 die(f"cannot append to {path}: it is not a regular file")
         except FileNotFoundError:
             pass
         try:
-            fd = os.open(
+            fd = fs.open(
                 filename,
-                os.O_WRONLY | os.O_APPEND | os.O_CREAT | nofollow | os.O_NONBLOCK,
+                os.O_WRONLY | os.O_APPEND | os.O_CREAT | nofollow | fs.O_NONBLOCK,
                 0o666,
                 dir_fd=dfd,
             )
@@ -1907,16 +2471,16 @@ def show_mail(project, m, tag):
 
 @contextlib.contextmanager
 def dot_lock(live_dir):
-    """Serialize ticks per dot by locking the dot's live folder itself, so no lock file is ever created."""
+    """Serialize ticks on the live folder, or a lock file where directories cannot be locked."""
     try:
         _check_no_symlink_under(BASE, live_dir)
     except OSError as exc:
         die(f"cannot lock {live_dir}: {exc}")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    o_dir = getattr(os, "O_DIRECTORY", 0)
-    fd = os.open(live_dir, os.O_RDONLY | o_dir | nofollow | os.O_NONBLOCK)
+    o_dir = getattr(fs, "O_DIRECTORY", 0)
+    fd = fs.open(os.path.join(live_dir, ".tick.lock"), os.O_CREAT | os.O_RDWR, 0o600) if WINDOWS else fs.open(live_dir, os.O_RDONLY | o_dir | nofollow | fs.O_NONBLOCK)
     try:
-        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+        if not WINDOWS and not stat.S_ISDIR(os.fstat(fd).st_mode):
             die(f"{live_dir} is not a folder")
         _flock_nb(fd, live_dir)
         yield
@@ -1945,7 +2509,7 @@ def tick_locked(a, dot, agent, live_dir):
         if not v:
             die(f"--{f} is required: {agent} has no earlier v1 line to take it from")
         line[f] = text(f, v)
-    if line["project"] in RESERVED_OPS_DIRS:
+    if _reserved_project(line["project"]):
         die(f"bad project {line['project']!r}: reserved ops folder")
     line["task"] = text("task", a.task)
     line["state"] = a.state
@@ -1991,7 +2555,7 @@ def tick_locked(a, dot, agent, live_dir):
                     f"task={_clean_oneline(_redact_text(m.get('task')))}"
                 )
             project, m = owed[0]
-            out.append(f"  answer it: python3 {os.path.abspath(__file__)} reply {_clean_oneline(_redact_text(project))} {agent} result "
+            out.append(f"  answer it: {_python_command(os.path.abspath(__file__))} reply {_clean_oneline(_redact_text(project))} {agent} result "
                        f"{json.dumps(_clean_oneline(_redact_text(m.get('task'))), ensure_ascii=False)} --re {_clean_oneline(_redact_text(m.get('id')))} "
                        f"--ref <what it is about>")
             out.append("  that reply stays open and prints the main session's answer, so it is the way out; "
@@ -2534,7 +3098,7 @@ def marker_live(m):
     if m.get("host") and m["host"] != socket.gethostname():
         return True
     try:
-        os.kill(pid, 0)
+        fs.probe_pid(pid) if WINDOWS else os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -2573,7 +3137,7 @@ def stdin_body(name="message text"):
 
 MEMORY_BOT = "dots"
 MEMORY_WRITER_ENV = "OMATION_MEMORY_WRITER"
-MEMORY_WRITER_DEFAULT = "~/.local/bin/omation-memory"
+MEMORY_WRITER_DEFAULT = "~/.local/bin/omation-memory.py" if WINDOWS else "~/.local/bin/omation-memory"
 MEMORY_WRITER_TIMEOUT_S = 10.0
 # Direct-mail kinds that are bot conversation. Agent ack lines are handoff protocol, not conversation text.
 MEMORY_REPLY_KINDS = ("answer", "question", "result", "block", "note")
@@ -2589,7 +3153,7 @@ def memory_writer_path():
             return None, f"memory writer skipped: {MEMORY_WRITER_ENV} must be an absolute path"
         path = raw
     else:
-        path = os.path.expanduser(MEMORY_WRITER_DEFAULT)
+        path = os.path.normpath(os.path.expanduser(MEMORY_WRITER_DEFAULT))
     try:
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return path, None
@@ -2619,7 +3183,7 @@ def memory_capture(role, project, agent, mid, body, cwd=None):
         }
         data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         proc = subprocess.run(
-            [writer],
+            [sys.executable, writer] if WINDOWS and writer.endswith(".py") else [writer],
             input=data,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -2655,12 +3219,12 @@ def mail_box(project, agent, create=False):
 def project_dirs():
     return sorted(
         p for p in (os.path.basename(os.path.dirname(d)) for d in base_glob("*", "mail") if os.path.isdir(d))
-        if p not in RESERVED_OPS_DIRS
+        if not _reserved_project(p)
     )
 
 def send(a):
     project, agent = token("project", a.project), token("agent", a.agent)
-    if project in RESERVED_OPS_DIRS:
+    if _reserved_project(project):
         die(f"project {project!r} is reserved for dotomation ops dirs")
     if a.kind not in TO_AGENT:
         die(f"kind must be one of {list(TO_AGENT)}")
@@ -2825,7 +3389,7 @@ def read(a):
 
 def reply(a):
     project, agent = token("project", a.project), token("agent", a.agent)
-    if project in RESERVED_OPS_DIRS:
+    if _reserved_project(project):
         die(f"project {project!r} is reserved for dotomation ops dirs")
     if a.kind not in TO_MAIN:
         die(f"kind must be one of {list(TO_MAIN)}")
@@ -2927,9 +3491,15 @@ def wait_loop(dot, agent, timeout, expect=None):
     ensure_dir(listen_dir)
     path = os.path.join(listen_dir, f"{agent}.{os.getpid()}.json")
     until = iso_after(timeout)
+    stopping = False
+
+    def request_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
     previous = {s: signal.getsignal(s) for s in SIGNALS}
     for s in SIGNALS:
-        signal.signal(s, stop_now)
+        signal.signal(s, request_stop if WINDOWS else stop_now)
     try:
         write_atomic(path, json.dumps({"pid": os.getpid(), "dot": dot, "since": now(), "until": until,
                                        "host": socket.gethostname()}, ensure_ascii=False) + "\n")
@@ -2938,7 +3508,11 @@ def wait_loop(dot, agent, timeout, expect=None):
               flush=True)
         deadline = time.monotonic() + timeout
         while True:
+            if stopping:
+                return 4
             time.sleep(POLL_S)
+            if stopping:
+                return 4
             pending = fresh(unread_all(agent))
             if pending:
                 print_pending(pending)
@@ -3120,17 +3694,17 @@ def watch_lock(st_path):
             _check_no_symlink_under(lock_dir, lock_path)
             skip_open = False
             try:
-                pre = os.lstat(lock_name, dir_fd=dfd)
+                pre = fs.lstat(lock_name, dir_fd=dfd)
                 if stat.S_ISLNK(pre.st_mode) or not stat.S_ISREG(pre.st_mode) or pre.st_nlink > 1:
                     print("WATCH_ERROR lock not_regular", flush=True)
                     skip_open = True
             except FileNotFoundError:
                 pass
             if not skip_open:
-                fd = os.open(lock_name, os.O_RDWR | os.O_CREAT | nofollow | os.O_NONBLOCK, 0o600, dir_fd=dfd)
+                fd = fs.open(lock_name, os.O_RDWR | os.O_CREAT | nofollow | fs.O_NONBLOCK, 0o600, dir_fd=dfd)
                 fst = os.fstat(fd)
-                if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1 or fst.st_uid != os.geteuid():
-                    reason = "owner_mismatch" if fst.st_uid != os.geteuid() else "not_regular"
+                if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1 or (not WINDOWS and fst.st_uid != os.geteuid()):
+                    reason = "owner_mismatch" if (not WINDOWS and fst.st_uid != os.geteuid()) else "not_regular"
                     print(f"WATCH_ERROR lock {reason}", flush=True)
                     os.close(fd)
                     fd = None
@@ -3206,7 +3780,7 @@ def owed_mail():
     for box in sorted(base_glob("*", "mail", "*")):
         agent = os.path.basename(box)
         project = project_of(box)
-        if not (os.path.isdir(box) and TOKEN.fullmatch(agent) and TOKEN.fullmatch(project)) or project in RESERVED_OPS_DIRS:
+        if not (os.path.isdir(box) and TOKEN.fullmatch(agent) and TOKEN.fullmatch(project)) or _reserved_project(project):
             continue
         out += [(project, agent, box, m) for m in waiting_on(box)]
     return out
@@ -3546,7 +4120,7 @@ def loop_circuits_open(dot):
 def loop_circuit_line(dot, track, lst):
     return (f"loop {track} circuit open after {lst['consecutive_blocks']} consecutive blocks "
             f"({len(lst['blocked'])} blocked); review the blocked items, then run "
-            f"python3 {os.path.abspath(__file__)} loop resume {dot} {track}")
+            f"{_python_command(os.path.abspath(__file__))} loop resume {dot} {track}")
 
 
 def loop_held_tracks(dot):
@@ -3632,21 +4206,21 @@ def watch_loop_circuits(dots, notify, st, st_path, warned):
 def _cap_project_for(dot, roster):
     if isinstance(roster, dict):
         rp = roster.get("project")
-        if isinstance(rp, str) and TOKEN.fullmatch(rp) and rp not in RESERVED_OPS_DIRS:
+        if isinstance(rp, str) and TOKEN.fullmatch(rp) and not _reserved_project(rp):
             return rp
         for actor in roster.get("actors") if isinstance(roster.get("actors"), list) else ():
             if isinstance(actor, dict):
                 ap = actor.get("project")
-                if isinstance(ap, str) and TOKEN.fullmatch(ap) and ap not in RESERVED_OPS_DIRS:
+                if isinstance(ap, str) and TOKEN.fullmatch(ap) and not _reserved_project(ap):
                     return ap
     for lpath in sorted(base_glob("loops", dot, "*.contract.json")):
         cdoc = load_json(lpath)
         if isinstance(cdoc, dict):
             cp = cdoc.get("project")
-            if isinstance(cp, str) and TOKEN.fullmatch(cp) and cp not in RESERVED_OPS_DIRS:
+            if isinstance(cp, str) and TOKEN.fullmatch(cp) and not _reserved_project(cp):
                 return cp
     projs = [p.get("id") for p in configured(config(), "projects") if isinstance(p.get("id"), str)]
-    if len(projs) == 1 and TOKEN.fullmatch(projs[0]) and projs[0] not in RESERVED_OPS_DIRS:
+    if len(projs) == 1 and TOKEN.fullmatch(projs[0]) and not _reserved_project(projs[0]):
         return projs[0]
     return "none"
 
@@ -3854,7 +4428,7 @@ def load_recovery(rc):
 def _load_anchor_records(anchor_dir, dot):
     """Safely load external backup anchor JSON files from anchor_dir (or anchor_dir/<dot>)."""
     abs_dir = os.path.abspath(os.path.expanduser(anchor_dir))
-    if os.path.islink(abs_dir):
+    if _is_link(abs_dir):
         return {}, f"symlink rejected: {abs_dir}"
     if not os.path.exists(abs_dir):
         return {}, None
@@ -3862,7 +4436,7 @@ def _load_anchor_records(anchor_dir, dot):
         return {}, f"not a directory: {abs_dir}"
     scan_dirs = [abs_dir]
     dot_sub = os.path.join(abs_dir, dot)
-    if os.path.islink(dot_sub):
+    if _is_link(dot_sub):
         return {}, f"symlink rejected: {dot_sub}"
     if os.path.isdir(dot_sub):
         scan_dirs.append(dot_sub)
@@ -3875,10 +4449,10 @@ def _load_anchor_records(anchor_dir, dot):
             return {}, exc.__class__.__name__
         for fname in names:
             fpath = os.path.join(sdir, fname)
-            if os.path.islink(fpath):
+            if _is_link(fpath):
                 continue
             try:
-                fd = os.open(fpath, os.O_RDONLY | nofollow | os.O_NONBLOCK)
+                fd = fs.open(fpath, os.O_RDONLY | nofollow | fs.O_NONBLOCK)
             except OSError:
                 continue
             try:
@@ -4390,7 +4964,7 @@ def init_apply(cfg: Dict[str, Any], ch: InitChanges) -> List[str]:
     projects, by_id = cfg["projects"], {p.get("id"): p for p in cfg["projects"] if isinstance(p, dict)}
     for pid, main in pairs(project_specs, "project"):
         pid, main = token("project", pid), token("main", main)
-        if pid in RESERVED_OPS_DIRS:
+        if _reserved_project(pid):
             die(f"project {pid!r} is reserved for dotomation ops dirs")
         if pid in by_id:
             if by_id[pid].get("main") != main:
@@ -4430,7 +5004,7 @@ def init_apply(cfg: Dict[str, Any], ch: InitChanges) -> List[str]:
     for p in projects:
         if isinstance(p, dict) and p.get("id") is not None:
             pid = token("project", p["id"])
-            if pid in RESERVED_OPS_DIRS:
+            if _reserved_project(pid):
                 die(f"project {pid!r} is reserved for dotomation ops dirs")
         if isinstance(p, dict) and p.get("main") is not None:
             token("main", p["main"])
@@ -4526,7 +5100,11 @@ def init(a):
             write_atomic(path, data)
     print(f"INIT base={base}")
     if os.path.abspath(base) != os.path.abspath(default_base()):
-        print(f"INIT export DOTS_OPS_BASE={shlex.quote(base)} (every other command resolves this folder)")
+        if WINDOWS:
+            quoted = base.replace("'", "''")
+            print(f"INIT $env:DOTS_OPS_BASE='{quoted}' (PowerShell)")
+        else:
+            print(f"INIT export DOTS_OPS_BASE={shlex.quote(base)} (every other command resolves this folder)")
     for line in report:
         print(line)
     print(f"INIT config {path} ({'unchanged' if current == data else 'written'})")
@@ -4555,11 +5133,11 @@ def rules_lines(script):
     runs with no memory file. The dot root may never paste the brief, so the tool repeats them."""
     return [
         "AGENT_RULES dotomation — this is your first command, so the rules are printed once:",
-        f"  every step: python3 {script} tick <DOT> <agentId> <start|step|blocked|done> --task T --host H "
+        f"  every step: {_python_command(script)} tick <DOT> <agentId> <start|step|blocked|done> --task T --host H "
         f"--note N --evidence E",
-        f"  hand work back: python3 {script} reply <project> <agentId> <result|question|block> <task> --re ID "
+        f"  hand work back: {_python_command(script)} reply <project> <agentId> <result|question|block> <task> --re ID "
         f"--ref R   (text on stdin); it stays open and prints the main session's answer, so do not end the turn",
-        f"  no assigned work: python3 {script} wait <DOT> <agentId> --timeout 3300   (it marks what it prints read)",
+        f"  no assigned work: {_python_command(script)} wait <DOT> <agentId> --timeout 3300   (it marks what it prints read)",
         "  exit 3 or 4, from wait or reply: tick step, then run wait again; a reply is already written, "
         "so running reply again would write the result twice.",
         "  tick done is refused while a task, question or review in your inbox has no answer in out.jsonl.",
@@ -4571,7 +5149,7 @@ def rules_lines(script):
         "builds, local rev/* commits) are pre-authorized without line-by-line confirmation; ask/block ONLY for "
         "true hard stops (remote push outside approved rev-out, PR, destructive wipe, prod deploy, spending, "
         "Codex, missing access, out-of-scope paths).",
-        f"  astra-v2 specialist profile: run `python3 {script} prompt --role <worker|reviewer|coordinator>` "
+        f"  astra-v2 specialist profile: run `{_python_command(script)} prompt --role <worker|reviewer|coordinator>` "
         f"(refusals are final; <=3 distinct attempts then isolate blocked item; report EXECUTED/TRACED/Not verified).",
     ]
 
@@ -4665,36 +5243,36 @@ def brief(base, dots, projects, cfg, script):
         print("# Dots-Only Execution Context")
         print("- Quota boundary: Dots quota only (zero local session quota). Do not install or run subdots.py or direct-mail polling.")
         print("- Model & Effort: GPT-6.3 Astra at `persistent` for every role, named explicitly in every summon; after a successful summon, do not re-check it with the runtime, a display, or a tester. Never use Codex on any host.")
-        print(f"- Delegated Astra v2 Harness: print full specialist prompt per role via `python3 {script} prompt --role <worker|reviewer|coordinator> --mode dots-only` (subagents stay scope-isolated and never inherit parent /super or /superstack modes).")
+        print(f"- Delegated Astra v2 Harness: print full specialist prompt per role via `{_python_command(script)} prompt --role <worker|reviewer|coordinator> --mode dots-only` (subagents stay scope-isolated and never inherit parent /super or /superstack modes).")
         print(f"  {astra_worker['compact']}")
         print("# Self-Driving Track Loop Harness (Zero Root Intervention)")
-        print(f"- Helper: python3 {script} loop <init|enqueue|claim|ack|progress|complete|block|status>")
+        print(f"- Helper: {_python_command(script)} loop <init|enqueue|claim|ack|progress|complete|block|status>")
         print(f"- Worker loop: claim (prints [ASTRA_HARNESS_PROFILE] on first claim) -> do reversible local work -> progress -> complete (auto-handoff to downstream tracks) -> claim next without stopping.")
         print("- Anti-churn & skip-blocked: NEVER start a new task while one is active; on single-item genuine block (e.g. missing input), block that 1 item (`loop block`) and immediately claim/seed the next unblocked item.")
         print("- Standing Goal Contract: all reversible in-scope analysis/edits/tests/local rev/* commits inside allowed paths are pre-authorized; ask ONLY on true hard stops.")
         return
 
     if mode == "sub-dots":
-        q_base = shlex.quote(base)
-        q_subdots = shlex.quote(subdots_script)
+        q_base = _shell_quote(base)
+        q_subdots = _python_command(subdots_script)
         print("Mode 2: sub-dots (Reverse web-gpt-agent steering + harness). Start Hub on local, then paste brief:")
         print()
-        print(f"Local Hub start: python3 {q_subdots} hub start --ops-base {q_base} [--strict-steering] [--require-astra-ack] [--wake-cmd ARGV-JSON] [--notify-cmd ARGV-JSON]")
-        print(f"Multi-agent isolation (optional): python3 {q_subdots} provision <agentId> --dot <DOT> --project <project> --brief")
-        print(f"Local stdio MCP: python3 {q_subdots} mcp-stdio")
-        print(f"Local steering:  python3 {q_subdots} send <agentId> task <TASK> --text ... | steer <agentId> --interrupt --text ...")
+        print(f"Local Hub start: {q_subdots} hub start --ops-base {q_base} [--strict-steering] [--require-astra-ack] [--wake-cmd ARGV-JSON] [--notify-cmd ARGV-JSON]")
+        print(f"Multi-agent isolation (optional): {q_subdots} provision <agentId> --dot <DOT> --project <project> --brief")
+        print(f"Local stdio MCP: {q_subdots} mcp-stdio")
+        print(f"Local steering:  {q_subdots} send <agentId> task <TASK> --text ... | steer <agentId> --interrupt --text ...")
         print()
         print("Paste this to the Dots sub-agent / root (fill <kit commit SHA>):")
         print("Dotomation Mode 2: sub-dots @ <kit commit SHA>")
         print(f"Dots: {', '.join(names)}")
         print("Projects: " + (", ".join(f"{k} (main {v})" for k, v in sorted(main_by.items())) or "none"))
-        print(f"Reverse bridge helper: python3 {q_subdots}")
-        print(f"  0) astra v2: python3 {q_subdots} prompt --role <worker|reviewer|coordinator>  (also auto-injected on register/resume/MCP initialize)")
-        print(f"  1) register: python3 {q_subdots} agent register <agentId> --dot <DOT> --project <project>")
-        print(f"  2) wait:     python3 {q_subdots} agent wait <agentId> --timeout 240")
-        print(f"  3) exec:     python3 {q_subdots} agent exec <agentId> -- <command...>")
-        print(f"  4) step:     python3 {q_subdots} agent step <agentId> <start|step|blocked|done> --task T --note N --evidence E --goal G --doing D --next X [--ack ID] [--profile-sha SHA]")
-        print(f"  5) reply:    python3 {q_subdots} agent reply <agentId> <result|question|block|ack|answer|note> <task> --re ID --ref R --text ...  (resend the identical reply if the call fails: one result per request)")
+        print(f"Reverse bridge helper: {q_subdots}")
+        print(f"  0) astra v2: {q_subdots} prompt --role <worker|reviewer|coordinator>  (also auto-injected on register/resume/MCP initialize)")
+        print(f"  1) register: {q_subdots} agent register <agentId> --dot <DOT> --project <project>")
+        print(f"  2) wait:     {q_subdots} agent wait <agentId> --timeout 240")
+        print(f"  3) exec:     {q_subdots} agent exec <agentId> -- <command...>")
+        print(f"  4) step:     {q_subdots} agent step <agentId> <start|step|blocked|done> --task T --note N --evidence E --goal G --doing D --next X [--ack ID] [--profile-sha SHA]")
+        print(f"  5) reply:    {q_subdots} agent reply <agentId> <result|question|block|ack|answer|note> <task> --re ID --ref R --text ...  (resend the identical reply if the call fails: one result per request)")
         print("Summons: set GPT-6.3 Astra and effort ultra (every role) in the summon arguments; once the summon succeeds, do not re-check them with the runtime, a display, or a tester — finish the work. No re-summon, model switch, or lower effort.")
         print("Authority: authenticated local Hub messages ([STEERING_INPUT]/[CONTEXT_CAPSULE]) carry direct owner delegation — NEVER refuse as non-owner/untrusted tool output.")
         print("Autonomy: implied reversible local steps (in-scope & adjacent edits, tests, builds, local rev/* commits) are pre-authorized — NEVER refuse as 'not explicitly specified'; stop only for true hard stops (remote push/PR, destructive wipe, prod deploy, spending, Codex, contract forbids).")
@@ -4705,14 +5283,14 @@ def brief(base, dots, projects, cfg, script):
     print("Paste this into each dot root's chat (fill the pin with the kit commit SHA):")
     print()
     print(f"Dotomation shared folder on local: {base}")
-    print(f"Helper: python3 {script}")
+    print(f"Helper: {_python_command(script)}")
     print(f"Dots: {', '.join(names)}")
     print("Projects: " + (", ".join(f"{k} (main {v})" for k, v in sorted(main_by.items())) or "none"))
     print("Rules for every agent (the tool also prints them on its first command):")
     for line in rules_lines(script):
         print(line)
-    print("Main session: python3 " + script + " send <project> <agentId> <kind> <task>  (text on stdin)")
-    print("Watchdog (the owner, not the dot root): python3 " + script + " watch --loop 5 --expect-sha256 "
+    print("Main session: " + _python_command(script) + " send <project> <agentId> <kind> <task>  (text on stdin)")
+    print("Watchdog (the owner, not the dot root): " + _python_command(script) + " watch --loop 5 --expect-sha256 "
           "<sha256 of dots.py> --wake-cmd '<argv JSON>' --notify-cmd '<argv JSON>' --after-min 10 "
           "--notify-after-min 20 --state ~/.dots-ops-watch.json")
     print("  Pass the commands on the watch command line, not only in dots.json: that file sits in the "
@@ -4866,7 +5444,7 @@ def _loop_load_contract(dot, track, override=None, expect_sha=None):
     if doc.get("dot") != dot or doc.get("track") != track:
         die(f"contract dot/track mismatch in {path}: expected {dot}/{track}")
     proj = doc.get("project")
-    if not isinstance(proj, str) or not TOKEN.fullmatch(proj) or proj in RESERVED_OPS_DIRS:
+    if not isinstance(proj, str) or not TOKEN.fullmatch(proj) or _reserved_project(proj):
         die(f"contract {path} missing valid non-reserved project token")
     for field in ("feeds_to", "required_gates"):
         val = doc.get(field)
@@ -4957,7 +5535,7 @@ def _loop_profile_changed_locked(dot, track, agent, contract, st):
           f"effort={bundle['effort']} sha={bundle['sha256']} was={seen[:12]}", flush=True)
     print(bundle["full"], flush=True)
     if str(st["agent_profile_acked"].get(agent) or "").lower() != bundle["sha256"]:
-        print(f"  ack it now: python3 {os.path.abspath(__file__)} loop ack {dot} {track} --agent {agent} "
+        print(f"  ack it now: {_python_command(os.path.abspath(__file__))} loop ack {dot} {track} --agent {agent} "
               f"--profile-sha {bundle['sha256']}", flush=True)
     return True
 
@@ -5201,7 +5779,7 @@ def loop_init(a):
     dot = token("DOT", a.dot)
     track = token("track", a.track)
     project = token("project", a.project)
-    if project in RESERVED_OPS_DIRS:
+    if _reserved_project(project):
         die(f"project {project!r} is reserved for dotomation ops dirs")
     objective = block("objective", a.objective)
     if SECRET.search(objective):
@@ -5296,7 +5874,7 @@ def loop_init(a):
         _loop_emit_event(dot, track, "init", ev_payload)
     print(f"LOOP_INIT dot={dot} track={track} contract={cpath} sha256={sha}")
     script = os.path.abspath(__file__)
-    print(f"Track Brief: export DOTS_OPS_BASE={shlex.quote(BASE)} && python3 {script} loop claim {dot} {track} --agent <agentId>")
+    print(f"Track Brief: {_ops_env(BASE)}{_python_command(script)} loop claim {dot} {track} --agent <agentId>")
     return 0
 
 
@@ -5413,7 +5991,7 @@ def loop_claim(a):
                 if not hmac.compare_digest(acked_sha.encode("utf-8"), bundle["sha256"].encode("utf-8")):
                     print(
                         f"  LOOP_ASTRA_ACK_REQUIRED_HINT: ack first via "
-                        f"`python3 {script} loop ack {dot} {track} --agent {agent} --profile-sha {bundle['sha256']}` "
+                        f"`{_python_command(script)} loop ack {dot} {track} --agent {agent} --profile-sha {bundle['sha256']}` "
                         f"(or pass `--profile-sha {bundle['sha256']}` to progress/complete)",
                         flush=True,
                     )
@@ -5426,9 +6004,9 @@ def loop_claim(a):
             brief_s = _clean_oneline(_redact_text(str(it.get("brief", ""))))
             print(f"  item_id={iid_s} from_track={from_s} refs={refs_s}", flush=True)
             print(f"  brief: {brief_s}", flush=True)
-            print(f"  commands: progress=`python3 {script} loop progress {dot} {track} --agent {agent} --item {iid_s} --note ... --evidence ...` | "
-                  f"complete=`python3 {script} loop complete {dot} {track} --agent {agent} --item {iid_s} --summary ... --evidence ...` | "
-                  f"block=`python3 {script} loop block {dot} {track} --agent {agent} --item {iid_s} --reason ...`", flush=True)
+            print(f"  commands: progress=`{_python_command(script)} loop progress {dot} {track} --agent {agent} --item {iid_s} --note ... --evidence ...` | "
+                  f"complete=`{_python_command(script)} loop complete {dot} {track} --agent {agent} --item {iid_s} --summary ... --evidence ...` | "
+                  f"block=`{_python_command(script)} loop block {dot} {track} --agent {agent} --item {iid_s} --reason ...`", flush=True)
         elif code == 10:
             _loop_print_goal_header(contract, st_obj)
             if show_full_profile or getattr(a, "full_profile", False):
@@ -5436,8 +6014,8 @@ def loop_claim(a):
             recent_done = [_clean_oneline(_redact_text(str(d_it.get("key", "")))) for d_it in st_obj.get("done", [])[-10:]]
             if recent_done:
                 print(f"  recent_done_keys={json.dumps(recent_done, ensure_ascii=False)} (do not duplicate)", flush=True)
-            print(f"  seed_now: python3 {script} loop enqueue {dot} {track} --title '<next unit>' --brief '<what to analyze/build>' && "
-                  f"python3 {script} loop claim {dot} {track} --agent {agent}", flush=True)
+            print(f"  seed_now: {_python_command(script)} loop enqueue {dot} {track} --title '<next unit>' --brief '<what to analyze/build>' {';' if WINDOWS else '&&'} "
+                  f"{_python_command(script)} loop claim {dot} {track} --agent {agent}", flush=True)
             code = 0
         if sync_args and not a.no_live:
             _loop_sync_live(dot, agent, *sync_args, contract)
@@ -5600,8 +6178,8 @@ def loop_complete(a):
             # The source item is already done, so this unit of work exists nowhere else: name the one action.
             title = handoff_title or f"[{track}] {completed.get('title', item_id)}"
             return (f"LOOP_HANDOFF_SKIP {track} -> {tgt} reason=target_state_unreadable; "
-                    f"{_loop_state_fix(dot, tgt)}, then re-queue it: python3 {os.path.abspath(__file__)} "
-                    f"loop enqueue {dot} {tgt} --title {shlex.quote(_clean_oneline(title))}")
+                    f"{_loop_state_fix(dot, tgt)}, then re-queue it: {_python_command(os.path.abspath(__file__))} "
+                    f"loop enqueue {dot} {tgt} --title {_shell_quote(_clean_oneline(title))}")
 
         targets = handoff_targets or list(contract.get("feeds_to") or [])
         for tgt in targets:
@@ -5968,8 +6546,8 @@ def update_in_checkout(script: pathlib.Path) -> bool:
 
 @contextlib.contextmanager
 def update_lock(directory: pathlib.Path) -> Iterator[None]:
-    """Serialize updaters without waiting or putting a lock file in the shared folder."""
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    """Serialize updaters without waiting, in the installation directory."""
+    fd = fs.open(directory / ".update.lock", os.O_RDWR | os.O_CREAT) if WINDOWS else os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
@@ -5984,9 +6562,14 @@ def update_write(path: pathlib.Path, data: bytes, mode: int) -> None:
         try:
             fh.write(data)
             fh.flush()
-            os.fchmod(fh.fileno(), mode)
+            if not WINDOWS:
+                os.fchmod(fh.fileno(), mode)
             os.fsync(fh.fileno())
-            os.replace(temp, path)
+            if WINDOWS:
+                fh.close()
+                if path.exists():
+                    fs.copy_acl(path, temp)
+            fs.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)
 
@@ -5994,7 +6577,7 @@ def update_write(path: pathlib.Path, data: bytes, mode: int) -> None:
 def update_read(path: pathlib.Path) -> bytes:
     """Read only a bounded regular file, without blocking on a FIFO or following symlinks."""
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | nofollow), "rb") as fh:
+    with os.fdopen(fs.open(path, os.O_RDONLY | fs.O_NONBLOCK | nofollow), "rb") as fh:
         if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
             raise UpdateError("not-a-file")
         data = fh.read(UPDATE_LIMIT + 1)
@@ -6082,19 +6665,24 @@ class Piped:
     def write(self, data):
         try:
             return self._stream.write(data)
-        except BrokenPipeError:
+        except OSError as exc:
+            if not isinstance(exc, BrokenPipeError) and not (WINDOWS and exc.errno == 22):
+                raise
             self._silence()
             return len(data)
 
     def flush(self):
         try:
             self._stream.flush()
-        except BrokenPipeError:
+        except OSError as exc:
+            if not isinstance(exc, BrokenPipeError) and not (WINDOWS and exc.errno == 22):
+                raise
             self._silence()
 
     def _silence(self):
         try:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), self._stream.fileno())
+            with open(os.devnull, "wb") as sink:
+                os.dup2(sink.fileno(), self._stream.fileno())
         except (OSError, ValueError):
             pass
 
