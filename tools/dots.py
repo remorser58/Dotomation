@@ -161,14 +161,14 @@ if WINDOWS:
 
 
         @functools.lru_cache(None)
-        def user_sid():
+        def user_sid(info_class=1):
             token = PTR()
             check(security.OpenProcessToken(PTR(kernel.GetCurrentProcess()), 8, c.byref(token)))
             try:
                 size = w.DWORD()
-                security.GetTokenInformation(token, 1, None, 0, c.byref(size))
+                security.GetTokenInformation(token, info_class, None, 0, c.byref(size))
                 info = c.create_string_buffer(size.value)
-                check(security.GetTokenInformation(token, 1, info, len(info), c.byref(w.DWORD())))
+                check(security.GetTokenInformation(token, info_class, info, len(info), c.byref(w.DWORD())))
                 return sid_string(PTR.from_buffer(info))
             finally:
                 kernel.CloseHandle(token)
@@ -190,7 +190,9 @@ if WINDOWS:
             if error:
                 raise c.WinError(error)
             try:
-                if sid_string(owner) != user_sid():
+                # An elevated token may assign its default owner group to newly created files.
+                # The sole full-control ACE must still name the user, never that group.
+                if sid_string(owner) not in (user_sid(), user_sid(4)):  # TokenUser, TokenOwner
                     raise PermissionError(f"owner mismatch: {path}")
                 if not acl or w.WORD.from_address(acl.value + 4).value != 1:
                     return False
@@ -562,7 +564,7 @@ if WINDOWS:
         def inherited_rules_lock(handle, path):
             buf = c.create_unicode_buffer(32768)
             check(kernel.GetFinalPathNameByHandleW(PTR(handle), buf, len(buf), 0))
-            if os.path.normcase(buf.value[4:]) != os.path.normcase(os.path.abspath(path)):
+            if os.path.normcase(buf.value[4:]) != os.path.normcase(os.path.realpath(path)):
                 raise OSError("inherited lock path mismatch")
             # FileAccessInformation distinguishes a shared attributes-only handle from the writer.
             access = w.DWORD()
@@ -1070,11 +1072,14 @@ def dot_rules_dir() -> str:
 def _dot_rules_folder() -> str:
     """dot_rules_dir(), created if missing and checked to be a private folder of this user."""
     folder = dot_rules_dir()
+    if WINDOWS:
+        fs.private_dir(folder)
+        return folder
     os.makedirs(folder, mode=0o700, exist_ok=True)
     st = os.lstat(folder)
-    if not stat.S_ISDIR(st.st_mode) or (not WINDOWS and st.st_uid != os.geteuid()):
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
         raise OSError(f"{folder} is not a folder of this user")
-    fs.protect(folder) if WINDOWS else os.chmod(folder, 0o700)
+    os.chmod(folder, 0o700)
     return folder
 
 

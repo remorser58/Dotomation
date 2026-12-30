@@ -5774,7 +5774,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
             if not sd.WINDOWS:
                 self.assertEqual(stat.S_IMODE(os.lstat(runner_sh).st_mode), 0o755)
             hjson = json.loads(pathlib.Path(os.path.join(sub_plugin, "hooks.json")).read_text(encoding="utf-8"))
-            self.assertEqual(hjson["subdots-subagent-session"]["SessionStart"][0]["command"], subprocess.list2cmdline([sys.executable, "-I", "-B", runner_sh, "subagent-start"]) if sd.WINDOWS else "./hooks/run-hook.sh subagent-start")
+            self.assertEqual(hjson["subdots-subagent-session"]["SessionStart"][0]["command"], subprocess.list2cmdline([sys.executable, "-I", "-B", os.path.realpath(runner_sh), "subagent-start"]) if sd.WINDOWS else "./hooks/run-hook.sh subagent-start")
 
             hook_exec = subprocess.run(
                 [ *([sys.executable, "-B"] if sd.WINDOWS else []), runner_sh, "subagent-start"],
