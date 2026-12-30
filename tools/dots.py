@@ -3148,10 +3148,28 @@ def stdin_body(name="message text"):
 
 MEMORY_BOT = "dots"
 MEMORY_WRITER_ENV = "OMATION_MEMORY_WRITER"
-MEMORY_WRITER_DEFAULT = "~/.local/bin/omation-memory.py" if WINDOWS else "~/.local/bin/omation-memory"
+MEMORY_WRITER_DEFAULT = "~/.local/bin/omation-memory"
 MEMORY_WRITER_TIMEOUT_S = 10.0
 # Direct-mail kinds that are bot conversation. Agent ack lines are handoff protocol, not conversation text.
 MEMORY_REPLY_KINDS = ("answer", "question", "result", "block", "note")
+
+
+def _memory_writer_argv(path):
+    if not WINDOWS:
+        return [path]
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".py":
+        return [sys.executable, "-I", "-B", path]
+    if ext in (".ts", ".js"):
+        # On older Windows Python versions shutil.which prepends the working directory.
+        runtimes = ("bun.exe",) if ext == ".ts" else ("node.exe", "bun.exe")
+        for executable in runtimes:
+            for entry in os.get_exec_path():
+                folder = pathlib.Path(entry.strip('"'))
+                if folder.is_absolute() and (folder / executable).is_file():
+                    return [str(folder / executable), path]
+        return None
+    return [path] if ext in (".exe", ".com") else None
 
 
 def memory_writer_path():
@@ -3160,16 +3178,18 @@ def memory_writer_path():
     if raw is not None:
         if raw == "off":
             return None, None
-        if not os.path.isabs(raw):
+        if not pathlib.Path(raw).is_absolute():
             return None, f"memory writer skipped: {MEMORY_WRITER_ENV} must be an absolute path"
-        path = raw
+        candidates = [raw]
     else:
-        path = os.path.normpath(os.path.expanduser(MEMORY_WRITER_DEFAULT))
-    try:
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path, None
-    except (OSError, ValueError):
-        pass
+        base = os.path.normpath(os.path.expanduser(MEMORY_WRITER_DEFAULT))
+        candidates = [base + ext for ext in (".exe", ".ts", ".js", ".py")] if WINDOWS else [base]
+    for path in candidates:
+        try:
+            if os.path.isfile(path) and os.access(path, os.X_OK) and _memory_writer_argv(path):
+                return path, None
+        except (OSError, ValueError):
+            continue
     if raw is not None:
         return None, "memory writer skipped: not an executable file"
     return None, None
@@ -3194,7 +3214,7 @@ def memory_capture(role, project, agent, mid, body, cwd=None):
         }
         data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         proc = subprocess.run(
-            [sys.executable, writer] if WINDOWS and writer.endswith(".py") else [writer],
+            _memory_writer_argv(writer),
             input=data,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

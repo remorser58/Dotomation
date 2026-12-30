@@ -1091,6 +1091,27 @@ class TestReverseSteeringAndDelivery(HubTestBase):
 
 
 class TestSupervisedExecAndEpochAndWatchdog(HubTestBase):
+    def test_signal_during_exec_watcher_start_finishes_the_run(self):
+        self.start_hub()
+        self.register_agent("w1")
+        original = signal.getsignal(signal.SIGINT)
+        start = threading.Thread.start
+
+        def interrupt(thread):
+            handler = signal.getsignal(signal.SIGINT)
+            if handler is not original:
+                handler(signal.SIGINT, None)
+            start(thread)
+
+        with mock.patch.object(threading.Thread, "start", interrupt), contextlib.redirect_stdout(io.StringIO()):
+            rc = sd.main(["agent", "exec", "w1", "--state-dir", self.state_dir, "--", sys.executable, "-B", "-c", "pass"])
+        self.assertEqual(rc, 130)
+        self.assertIs(signal.getsignal(signal.SIGINT), original)
+        result = cli_run(["await-any", "--after", "0", "--event-type", "exec_finished", "--no-inbox",
+                          "--timeout", "3", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([e["payload"]["status"] for e in json.loads(result.stdout)["events"]], ["interrupted"])
+
     def test_supervised_exec_mid_command_interrupt_kills_process_group(self):
         self.start_hub()
         self.register_agent("w1")
@@ -6947,6 +6968,21 @@ class TestDotUsageStaysWhileWorkWaits(unittest.TestCase):
 
     def limit_events(self):
         return [e for e in self.core.local_events(limit=1000)["events"] if e["event_type"] == "dot_limit"]
+
+    def test_failed_thread_start_keeps_a_slot_and_allows_the_next_usage_check(self):
+        values = {"agent": "worker", "dot": "DOT-A"}
+        self.core._action_sem = threading.BoundedSemaphore(1)
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("thread launch failed")):
+            with self.assertRaises(RuntimeError):
+                self.core._spawn_cmd_hook([sys.executable, "-c", "pass"], values, "wake_triggered", "worker")
+            with self.assertRaises(RuntimeError):
+                self.core._check_dot_usage("DOT-A", values)
+        self.core._spawn_cmd_hook([sys.executable, "-c", "pass"], values, "wake_triggered", "worker")
+        self.core._check_dot_usage("DOT-A", values)
+        self.tick(0)
+        events = self.core.local_events(limit=100)["events"]
+        self.assertEqual([e["payload"]["exit"] for e in events if e["event_type"] == "wake_triggered"], [0])
+        self.assertEqual(self.reads(), ["DOT-A"])
 
     def test_the_line_stays_while_the_work_waits_and_is_told_once(self):
         mid = self.core.local_send({"agent_id": "probe-1", "kind": "task", "task": "M2-PROBE", "text": "read-only",

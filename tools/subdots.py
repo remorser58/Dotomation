@@ -1095,7 +1095,7 @@ def iso_utc(ts: Optional[float] = None) -> str:
 
 MEMORY_BOT = "dots"
 MEMORY_WRITER_ENV = "OMATION_MEMORY_WRITER"
-MEMORY_WRITER_DEFAULT = "~/.local/bin/omation-memory.py" if WINDOWS else "~/.local/bin/omation-memory"
+MEMORY_WRITER_DEFAULT = "~/.local/bin/omation-memory"
 MEMORY_WRITER_TIMEOUT_S = 10.0
 MEMORY_USER_KINDS = ("task", "steer", "interrupt", "question", "answer", "review", "note")
 MEMORY_ASSISTANT_KINDS = ("answer", "question", "result", "block", "note")
@@ -1106,22 +1106,42 @@ def _memory_managed_request(request_id: Any) -> bool:
     return isinstance(request_id, str) and request_id.startswith("bothub-")
 
 
+def _memory_writer_argv(path):
+    if not WINDOWS:
+        return [path]
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".py":
+        return [sys.executable, "-I", "-B", path]
+    if ext in (".ts", ".js"):
+        # On older Windows Python versions shutil.which prepends the working directory.
+        runtimes = ("bun.exe",) if ext == ".ts" else ("node.exe", "bun.exe")
+        for executable in runtimes:
+            for entry in os.get_exec_path():
+                folder = pathlib.Path(entry.strip('"'))
+                if folder.is_absolute() and (folder / executable).is_file():
+                    return [str(folder / executable), path]
+        return None
+    return [path] if ext in (".exe", ".com") else None
+
+
 def _memory_writer_path() -> Tuple[Optional[str], Optional[str]]:
     """(path, warning) for the trusted local mneMopi writer; None path with None warning means absent/disabled."""
     raw = os.environ.get(MEMORY_WRITER_ENV)
     if raw is not None:
         if raw == "off":
             return None, None
-        if not os.path.isabs(raw):
+        if not pathlib.Path(raw).is_absolute():
             return None, f"memory writer skipped: {MEMORY_WRITER_ENV} must be an absolute path"
-        path = raw
+        candidates = [raw]
     else:
-        path = os.path.normpath(os.path.expanduser(MEMORY_WRITER_DEFAULT))
-    try:
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path, None
-    except (OSError, ValueError):
-        pass
+        base = os.path.normpath(os.path.expanduser(MEMORY_WRITER_DEFAULT))
+        candidates = [base + ext for ext in (".exe", ".ts", ".js", ".py")] if WINDOWS else [base]
+    for path in candidates:
+        try:
+            if os.path.isfile(path) and os.access(path, os.X_OK) and _memory_writer_argv(path):
+                return path, None
+        except (OSError, ValueError):
+            continue
     if raw is not None:
         return None, "memory writer skipped: not an executable file"
     return None, None
@@ -1152,7 +1172,7 @@ def _memory_capture(
         }
         data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         proc = subprocess.run(
-            [sys.executable, writer] if WINDOWS and writer.endswith(".py") else [writer],
+            _memory_writer_argv(writer),
             input=data,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -3453,6 +3473,13 @@ class HubCore:
                 mask_next = True
         return out
 
+    def _start_action(self, action: Callable[[], None]) -> None:
+        th = threading.Thread(target=action, daemon=True)
+        with self._action_lock:
+            self._action_pool = [t for t in self._action_pool if t.is_alive()]
+            th.start()
+            self._action_pool.append(th)
+
     def _spawn_cmd_hook(self, argv: List[str], values: Dict[str, Any], event_type: str, agent_id: str) -> None:
         if self.wake_hub.stop_event.is_set():
             return
@@ -3530,11 +3557,11 @@ class HubCore:
             finally:
                 self._action_sem.release()
 
-        th = threading.Thread(target=_runner, daemon=True)
-        with self._action_lock:
-            self._action_pool = [t for t in self._action_pool if t.is_alive()]
-            th.start()
-            self._action_pool.append(th)
+        try:
+            self._start_action(_runner)
+        except RuntimeError:
+            self._action_sem.release()
+            raise
 
     def _priority_for_kind(self, kind: str, interrupt: bool) -> int:
         if interrupt or kind in INTERRUPT_KINDS:
@@ -3968,11 +3995,12 @@ class HubCore:
                 with self._usage_lock:
                     self._usage_running.discard(dot)
 
-        th = threading.Thread(target=_runner, daemon=True)
-        with self._action_lock:
-            self._action_pool = [t for t in self._action_pool if t.is_alive()]
-            th.start()
-            self._action_pool.append(th)
+        try:
+            self._start_action(_runner)
+        except RuntimeError:
+            with self._usage_lock:
+                self._usage_running.discard(dot)
+            raise
 
     def _usage_line(self, dot: str, argv: Sequence[str], rc: Any, out: str) -> Tuple[str, str]:
         """(state, line): the first DOT_LIMIT/DOT_USAGE line usage_cmd printed for this dot, as limit, ok or
@@ -7551,25 +7579,6 @@ class HubCore:
             ws_is_git = bool(ws_root and inspect_git_workspace(ws_root).get("is_git"))
             before_ws_snap = _snapshot_workspace_files(ws_root) if (ws_root and not ws_is_git) else None
 
-            try:
-                proc = (fs.GroupProcess if WINDOWS else subprocess.Popen)(
-                    argv,
-                    cwd=cwd_abs,
-                    env=_safe_tool_exec_env(),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-            except OSError as exc:
-                fin_err_ts = utc_now_ts()
-                with self.ledger.tx() as conn:
-                    conn.execute(
-                        "UPDATE exec_runs SET status = 'failed', exit_code = 127, output_tail = ?, ended_at = ? WHERE exec_id = ?",
-                        (self._scrub_hook_text(str(exc))[-2000:], fin_err_ts, exec_id),
-                    )
-                raise HubError("EXEC_FAILED", f"failed to spawn command: {self._scrub_hook_text(str(exc))}", status=500) from exc
-
             out_buf = bytearray()
             truncated = False
             buf_lock = threading.Lock()
@@ -7598,7 +7607,25 @@ class HubCore:
                         else:
                             truncated = True
 
-            drain_th = _start_output_reader(proc, _drain)
+            try:
+                proc = (fs.GroupProcess if WINDOWS else subprocess.Popen)(
+                    argv,
+                    cwd=cwd_abs,
+                    env=_safe_tool_exec_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                drain_th = _start_output_reader(proc, _drain)
+            except (OSError, RuntimeError) as exc:
+                fin_err_ts = utc_now_ts()
+                with self.ledger.tx() as conn:
+                    conn.execute(
+                        "UPDATE exec_runs SET status = 'failed', exit_code = 127, output_tail = ?, ended_at = ? WHERE exec_id = ?",
+                        (self._scrub_hook_text(str(exc))[-2000:], fin_err_ts, exec_id),
+                    )
+                raise HubError("EXEC_FAILED", f"failed to start supervised command: {self._scrub_hook_text(str(exc))}", status=500) from exc
 
             interrupted_by: Optional[str] = None
             timed_out = False
@@ -13123,16 +13150,8 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
         for k, v in os.environ.items()
         if k not in ("SUBDOTS_SESSION_TOKEN", "SUBDOTS_AGENT_TOKEN", "SUBDOTS_HUB_TOKEN")
     }
-    try:
-        proc = (fs.GroupProcess if WINDOWS else subprocess.Popen)(
-            cmd_args,
-            cwd=a.cwd or None,
-            env=child_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-    except OSError as exc:
+
+    def _start_error(exc: Exception) -> HubError:
         with contextlib.suppress(HubError):
             http_post(
                 hub_url,
@@ -13149,7 +13168,7 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
                     "interrupted_by": None,
                 },
             )
-        raise
+        return HubError("EXEC_FAILED", str(exc), status=500)
 
     ring = bytearray()
     ring_cap = 16384
@@ -13180,7 +13199,18 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
                 except (BrokenPipeError, OSError):
                     stdout_broken = True
 
-    drain_th = _start_output_reader(proc, _drain_output)
+    try:
+        proc = (fs.GroupProcess if WINDOWS else subprocess.Popen)(
+            cmd_args,
+            cwd=a.cwd or None,
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        drain_th = _start_output_reader(proc, _drain_output)
+    except (OSError, RuntimeError) as exc:
+        raise _start_error(exc) from exc
 
     done_event = threading.Event()
     sig_aborted = False
@@ -13260,12 +13290,11 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
         raise _ExecSignalAbort()
 
     previous_sigs = {s: signal.getsignal(s) for s in SIGNALS}
-    for s in SIGNALS:
-        signal.signal(s, _on_exec_sig)
-
     watch_th = threading.Thread(target=_watch_interrupt, daemon=True)
     try:
         try:
+            for s in SIGNALS:
+                signal.signal(s, _on_exec_sig)
             watch_th.start()
             if WINDOWS:
                 while proc.poll() is None:
@@ -13281,7 +13310,7 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
             rc = proc.wait()
             with proc_lock:
                 reaped_flag[0] = True
-        except BaseException:
+        except BaseException as exc:
             done_event.set()
             _abort_watch_conn()
             _terminate_process_group(proc.pid, proc, grace_s, proc_lock=proc_lock, reaped_flag=reaped_flag)
@@ -13289,6 +13318,8 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
                 proc.wait(timeout=1.0)
             with proc_lock:
                 reaped_flag[0] = True
+            if isinstance(exc, (RuntimeError, OSError)):
+                raise _start_error(exc) from exc
             raise
     finally:
         if WINDOWS:
@@ -13315,14 +13346,16 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
     norm_tail = normalize_spin_output(tail)
     stderr_hash = hashlib.sha256(norm_tail.encode("utf-8")).hexdigest()[:16] if rc != 0 else ""
 
-    status = "interrupted" if interrupted else ("completed" if rc == 0 else "failed")
+    status = "interrupted" if interrupted or sig_aborted else ("completed" if rc == 0 else "failed")
     interrupted_by = intr_msgs[0]["id"] if interrupted and intr_msgs else None
 
     fin_res: Dict[str, Any] = {}
     if interrupted or sig_aborted:
         done_event.set()
         _abort_watch_conn()
-        watch_th.join(timeout=1.0)
+        # A signal can abort Thread.start before there is anything to join.
+        if watch_th.is_alive():
+            watch_th.join(timeout=1.0)
         try:
             fin_res, _ = agent_http_post(
                 state_dir,
