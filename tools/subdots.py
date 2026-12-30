@@ -605,6 +605,12 @@ def _python_command(script):
     return f"python3 {shlex.quote(script)}"
 
 
+def _on_success(first, second):
+    if WINDOWS:
+        return f"{first}; if ($LASTEXITCODE -eq 0) {{ {second} }}"
+    return f"{first} && {second}"
+
+
 def _is_link(path):
     if WINDOWS:
         try:
@@ -11166,6 +11172,12 @@ def _hub_start_command(state_dir: str, recorded: bool = False) -> str:
     return f"{cmd} --recorded" if recorded else cmd
 
 
+def _restart_command(state_dir: str, recorded: bool) -> str:
+    stop = f"{_python_command(os.path.abspath(__file__))} hub stop --state-dir {_shell_quote(state_dir)}"
+    start = _hub_start_command(state_dir, recorded=recorded)
+    return _on_success(stop, start if recorded else start + " <your flags>")
+
+
 def start_recorded_hub(state_dir: str) -> None:
     """Start the hub of this state dir through the official `hub start --recorded`, with the settings and working
     directory it last ran with. A hub its owner stopped with `hub stop` stays down until `hub start`. The exit status
@@ -11225,8 +11237,7 @@ def main_send(state_dir: str, params: Dict[str, Any]) -> Any:
         raise HubError(
             "HUB_OUTDATED",
             "the running hub does not keep the read-only mark, so nothing was sent; restart it on this version: "
-            f"{_python_command(os.path.abspath(__file__))} hub stop --state-dir {_shell_quote(state_dir)} {';' if WINDOWS else '&&'} "
-            f"{_hub_start_command(state_dir, recorded=True)}",
+            f"{_restart_command(state_dir, recorded=True)}",
             status=409,
         ) from exc
 
@@ -11451,8 +11462,7 @@ def cmd_hub_start(a: argparse.Namespace) -> int:
         if rec is not None and rec["flags"] != _hub_start_flags(_ran_with(a)):
             print(
                 f"subdots: HUB runs with other flags (pid={existing.get('pid')}); to apply yours: "
-                f"{_python_command(os.path.abspath(__file__))} hub stop --state-dir {_shell_quote(state_dir)} "
-                f"{';' if WINDOWS else '&&'} {_hub_start_command(state_dir)} <your flags>",
+                f"{_restart_command(state_dir, recorded=False)}",
                 file=sys.stderr,
             )
             return 2

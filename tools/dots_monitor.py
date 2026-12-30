@@ -872,8 +872,11 @@ def probe_reader(tail_bytes, nonce):
     """One bounded read. A failed tail aborts its frame, even after partial output."""
     return """read_probe() {
   limit=${4:-%d}
-  size=${5:-}
-  if [ -r "$1" ] && { [ -n "$size" ] || size=$(wc -c 2>&1 < "$1"); }; then
+  if [ -n "${dots_native_key:-}" ]; then
+    printf '%%s\\t%s\\t%%s\\t%%s\\t%%s\\t%%s\\n' "$dots_native_key" "$limit" "$1" "$2" "$3"
+    return
+  fi
+  if [ -r "$1" ] && size=$(wc -c 2>&1 < "$1"); then
     while [ "${size# }" != "$size" ]; do size=${size# }; done
     case "$size" in ''|*[!0-9]*) ;; *)
       printf '%%s %%s\\n' "$2" "$size"
@@ -887,7 +890,7 @@ def probe_reader(tail_bytes, nonce):
     esac
   fi
   printf '%%s\\n' "$3"
-} 3>&1""" % (tail_bytes, nonce)
+} 3>&1""" % (tail_bytes, nonce, nonce)
 
 
 def ledger_script(root, dots, tail_bytes, nonce, roster_max_bytes=None, loops_root=None, loop_max_bytes=None):
@@ -918,24 +921,14 @@ def ledger_script(root, dots, tail_bytes, nonce, roster_max_bytes=None, loops_ro
         parts.append('  fi')
     parts.append('  d="$root/$dot"')
     parts.append("""  if [ ! -d "$d" ]; then printf '==NODIR %s\\n'; continue; fi""" % nonce)
-    # Counting each file in a separate shell process dominates a large local scan on Windows.
-    # Keep names in argv. Never open a path taken from a utility's output.
-    parts.append('  set --')
+    parts.append('  n=0')
     parts.append('  for f in "$d"/*.jsonl; do')
     parts.append('    [ -f "$f" ] || continue')
-    parts.append("""    [ "$#" -lt %d ] || { printf '==TOOMANY %s\\n'; break; }"""
+    parts.append('    n=$((n+1))')
+    parts.append("""    [ "$n" -le %d ] || { printf '==TOOMANY %s\\n'; break; }"""
                  % (MAX_LIVE_FILES, nonce))
-    parts.append('    set -- "$@" "$f"')
+    parts.append('    read_probe "$f" "==FILE %s ${f##*/}" "==UNREAD %s ${f##*/}"' % (nonce, nonce))
     parts.append('  done')
-    parts.append("""  sizes=''
-  if [ "$#" -gt 1 ]; then sizes=$(wc -c -- "$@" 2>/dev/null) || sizes=''; fi
-  for f in "$@"; do
-    count=''
-    if IFS=' ' read -r bytes name && [ "$name" = "$f" ]; then count=$bytes; fi
-    read_probe "$f" "==FILE %s ${f##*/}" "==UNREAD %s ${f##*/}" %d "$count"
-  done <<DOTS_SIZES
-$sizes
-DOTS_SIZES""" % (nonce, nonce, tbytes))
     parts.append('  if [ -f "$d/roster.json" ]; then')
     parts.append('    read_probe "$d/roster.json" "==FILE %s roster.json" "==UNREAD %s roster.json" %d'
                  % (nonce, nonce, rmax))
@@ -2562,6 +2555,31 @@ def _local_shell():
     return None
 
 
+def _read_windows_samples(dump, marker):
+    """Use the caller's Windows access rights. An MSYS shell may have backup privileges."""
+    lines = []
+    for row in dump.split("\n"):
+        if not row.startswith(marker + "\t"):
+            lines.append(row)
+            continue
+        _, nonce, limit, path, header, unreadable = row.split("\t")
+        try:
+            # Open the same handle we read. Check every component for reparse points.
+            with os.fdopen(fs.open(path, os.O_RDONLY), "rb") as fh:
+                size = os.fstat(fh.fileno()).st_size
+                start = max(0, size - int(limit))
+                fh.seek(start)
+                data = fh.read(size - start)
+        except (ValueError, OSError):
+            lines.append(unreadable)
+            continue
+        if len(data) != size - start:
+            lines.append(unreadable)
+            continue
+        lines.extend([f"{header} {size}", data.decode("utf-8", "replace"), f"==END {nonce}"])
+    return "\n".join(lines)
+
+
 class Transport:
     def __init__(self, timeout=25, gh_timeout=25):
         self.timeout = timeout
@@ -2569,19 +2587,28 @@ class Transport:
 
     def run(self, host, script):
         """Run one read-only shell script on a host; return (stdout, error)."""
+        marker = None
         if host in (None, "", "local", "localhost"):
             shell = _local_shell()
             if not shell:
                 return None, "local monitor needs sh on PATH or Git for Windows with sh.exe"
             if WINDOWS:
                 python = shlex.quote(sys.executable.replace("\\", "/"))
-                script = f'python3() {{ {python} "$@"; }}\n' + script
+                marker = new_nonce()
+                home = shlex.quote(os.path.expanduser("~").replace("\\", "/"))
+                script = f'HOME={home}\ndots_native_key={marker}\npython3() {{ {python} "$@"; }}\n' + script
             cmd = [shell, "-c", script]
         else:
             # "--" ends ssh's options, so a configured host can never be parsed as one.
             cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
                    "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
                    "--", host, script]
+        output, error = self._run_command(host, cmd)
+        if marker and not error:
+            output = _read_windows_samples(output, marker)
+        return output, error
+
+    def _run_command(self, host, cmd):
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                   timeout=self.timeout)

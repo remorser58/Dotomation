@@ -1104,6 +1104,9 @@ class DotsPilotTests(unittest.TestCase):
             "    return (root / 'uuid.txt').read_text().strip()\n"
             "def inspect(root):\n"
             "    return json.loads((root / 'jobs.json').read_text())\n"
+            "if __name__ == '__main__':\n"
+            "    import sys\n"
+            "    print(json.dumps(sys.argv[1:]))\n"
         )
         pathlib.Path(rec_script).write_text(rec_code, encoding="utf-8")
         rec_sha = dp._sha256_file(rec_script)
@@ -1193,8 +1196,18 @@ class DotsPilotTests(unittest.TestCase):
             "job-vm-1": {"phase": "ACTIVE", "rev": 2, "head": "abc123head", "attempt": 1, "stage": "prep", "next_stage": "render"}
         })
 
+        def preview_args(response):
+            [cmd] = [s for s in response["commands"] if " preview " in s]
+            if dp.WINDOWS:
+                argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd + "; exit $LASTEXITCODE"]
+            else:
+                argv = [sys.executable] + shlex.split(cmd)[1:]
+            run = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return json.loads(run.stdout)
+
         rcmd = json.loads(run_pilot(["vm-backup", "restore-cmd", "--job", "job-vm-1", "--json"], self.pilot_dir).stdout)
-        self.assertTrue(any("preview job-vm-1 2 1 job-vm-1-preview" in c for c in rcmd["commands"]))
+        self.assertEqual(preview_args(rcmd), ["preview", "job-vm-1", "2", "1", "job-vm-1-preview"])
 
         # Live recovery.py inspect() 'revision' schema + dotted/colon job ID preview_name sanitization + --no-apply-tracks
         _write_json(jobs_file, {
@@ -1203,9 +1216,9 @@ class DotsPilotTests(unittest.TestCase):
         st_rev = json.loads(run_pilot(["vm-backup", "status", "--json"], self.pilot_dir).stdout)
         self.assertEqual(st_rev["jobs"]["job.vm:1"]["rev"], 4)
         rcmd_dot = json.loads(run_pilot(["vm-backup", "restore-cmd", "--job", "job.vm:1", "--json"], self.pilot_dir).stdout)
-        self.assertTrue(any("preview job.vm:1 4 2 job-vm-1-preview" in c for c in rcmd_dot["commands"]))
+        self.assertEqual(preview_args(rcmd_dot), ["preview", "job.vm:1", "4", "2", "job-vm-1-preview"])
         rcmd_ok = json.loads(run_pilot(["vm-backup", "restore-cmd", "--job", "job.vm:1", "--preview-name", "good_prev-1", "--json"], self.pilot_dir).stdout)
-        self.assertTrue(any("preview job.vm:1 4 2 good_prev-1" in c for c in rcmd_ok["commands"]))
+        self.assertEqual(preview_args(rcmd_ok), ["preview", "job.vm:1", "4", "2", "good_prev-1"])
         self.assertNotEqual(run_pilot(["vm-backup", "restore-cmd", "--job", "job.vm:1", "--preview-name", ""], self.pilot_dir).returncode, 0)
         self.assertNotEqual(run_pilot(["vm-backup", "restore-cmd", "--job", "job.vm:1", "--preview-name", "-bad"], self.pilot_dir).returncode, 0)
 

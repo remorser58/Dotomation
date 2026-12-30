@@ -707,7 +707,8 @@ class TestRelease103(unittest.TestCase):
                 class FailedRead(dm.Transport):
                     def run(self, host, script):
                         stub = failed_tool + "() { " + result + "; }\n"
-                        return super().run(host, stub + script)
+                        # Exercise the POSIX reader that also runs on remote hosts.
+                        return self._run_command(host, [dm._local_shell(), "-c", stub + script])
                 snap = dm.build_snapshot(config, FailedRead(), NOW)
                 table = dm.render_table(snap)
                 self.assertIn("DOTS_ERROR ledger DOT-A: writer.jsonl unreadable", table)

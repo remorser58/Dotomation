@@ -659,6 +659,12 @@ def _python_command(script):
     return f"python3 {shlex.quote(script)}"
 
 
+def _on_success(first, second):
+    if WINDOWS:
+        return f"{first}; if ($LASTEXITCODE -eq 0) {{ {second} }}"
+    return f"{first} && {second}"
+
+
 def _is_link(path):
     if WINDOWS:
         try:
@@ -1013,9 +1019,9 @@ def aside_bin() -> Optional[str]:
     """The Aside CLI: $DOTS_ASIDE when set (empty or missing means none here), else `aside` on PATH, else
     ~/.local/bin/aside. Never read from dots.json, which the dot root can write."""
     env = os.environ.get("DOTS_ASIDE")
-    candidates = [shutil.which("aside"), os.path.expanduser("~/.local/bin/aside")]
-    if WINDOWS and os.environ.get("LOCALAPPDATA"):
-        candidates.append(os.path.join(os.environ["LOCALAPPDATA"], "Aside", "CLI", "current", "aside.exe"))
+    candidates = [shutil.which("aside")]
+    if not WINDOWS:
+        candidates.append(os.path.expanduser("~/.local/bin/aside"))
     for cand in ([env] if env is not None else candidates):
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
@@ -6019,8 +6025,11 @@ def loop_claim(a):
             recent_done = [_clean_oneline(_redact_text(str(d_it.get("key", "")))) for d_it in st_obj.get("done", [])[-10:]]
             if recent_done:
                 print(f"  recent_done_keys={json.dumps(recent_done, ensure_ascii=False)} (do not duplicate)", flush=True)
-            print(f"  seed_now: {_python_command(script)} loop enqueue {dot} {track} --title '<next unit>' --brief '<what to analyze/build>' {';' if WINDOWS else '&&'} "
-                  f"{_python_command(script)} loop claim {dot} {track} --agent {agent}", flush=True)
+            seed = _on_success(
+                f"{_python_command(script)} loop enqueue {dot} {track} --title '<next unit>' --brief '<what to analyze/build>'",
+                f"{_python_command(script)} loop claim {dot} {track} --agent {agent}",
+            )
+            print(f"  seed_now: {seed}", flush=True)
             code = 0
         if sync_args and not a.no_live:
             _loop_sync_live(dot, agent, *sync_args, contract)
