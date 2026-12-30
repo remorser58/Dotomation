@@ -8,6 +8,8 @@ Dots 본체(루트 채팅)를 경유해 대화를 중계하지 않으며, **Astr
 
 ## 아키텍처 (Enforced & Immortal Reverse Bridge v1.8)
 
+그림의 Unix 소켓은 macOS·Linux에서 사용합니다. Windows는 소유자 전용 DACL로 상태 폴더와 SQLite 원장을 보호하고, 로컬 전용 포트에서 허브와 클라이언트가 서로 인증합니다.
+
 ```text
 +---------------------------+        Unix Socket (0600)         +----------------------------------+
 |  로컬 메인 세션            | <==============================> |  Reverse Bridge Hub              |
@@ -61,6 +63,8 @@ Dots 본체(루트 채팅)를 경유해 대화를 중계하지 않으며, **Astr
 
 ## 빠른 시작
 
+Windows 10·11에서는 PowerShell 또는 명령 프롬프트에서 `py -B tools/subdots.py hub start --strict-steering --require-astra-ack`로 허브를 시작할 수 있습니다. 아래 예시의 `python3`은 `py`로 바꾸고 여러 줄 명령은 한 줄로 입력하세요. Windows의 `install-host-hooks`는 현재 Python 경로를 사용해 셸 없이 실행할 훅을 생성합니다.
+
 ### 1. 초기화 (Mode 2 선택)
 ```bash
 python3 tools/dots.py init --mode sub-dots --dot DOT-A --project myproj=myproj-main --yes
@@ -68,7 +72,7 @@ python3 tools/dots.py init --mode sub-dots --dot DOT-A --project myproj=myproj-m
 
 ### 2. 오너 측 Reverse Bridge Hub & Astra v2 계약 세팅
 ```bash
-# ~/.subdots (0700)에 허브 구동 (--require-astra-ack 로 Astra v2 세대별 확인 강제)
+# 소유자 전용 ~/.subdots에 허브 구동 (--require-astra-ack 로 Astra v2 세대별 확인 강제)
 python3 tools/subdots.py hub start --ops-base ~/.dots-ops [--wake-cmd ARGV-JSON] [--notify-cmd ARGV-JSON] [--require-provision] --strict-steering --require-astra-ack --enable-tool-proxy
 
 # 멀티 에이전트 격리 프로비저닝 + 바로 붙여넣기용 Astra v2 브리프 생성

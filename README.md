@@ -30,6 +30,10 @@ Dotomation은 사용자의 목적에 따라 **두 가지 운영 모드** 중 하
 
 ## 모드 선택하기 (`dots.py init`)
 
+네 도구는 Windows 10·11, macOS, Linux에서 Python 3.9 이상으로 각각 실행할 수 있습니다. Windows에서는 일반 계정으로 PowerShell이나 명령 프롬프트에서 `py -B tools/dots.py --help`를 실행해 보세요. 아래 예시의 `python3`은 `py` 또는 설치한 Python 실행 파일로 바꾸고, `\`로 이어진 명령은 한 줄로 입력하세요. 도구가 Windows에서 출력하는 복사·실행용 명령은 PowerShell용입니다.
+
+Windows의 비공개 상태는 소유자 전용 DACL로 보호합니다. 로컬 모니터링에는 PATH의 `sh` 또는 Git for Windows가 필요합니다. 파일럿은 `py -B tools/dots_pilot.py render-service --target windows`로 작업 스케줄러용 XML만 출력합니다.
+
 - **1번 `dots-only` 세팅:**
   ```bash
   python3 tools/dots.py init --mode dots-only --dot <DOT_ID> --yes
@@ -68,7 +72,7 @@ python3 tools/dots_pilot.py brief          # 트랙별 Astra v2 서브에이전�
 python3 tools/dots_pilot.py wgpt-instructions apply --config /path/to/wgpt-daemon/data/config.json  # Web GPT Agent mcp.instructions 주입 (실행 중 데몬은 재시작해야 반영, 재시작 직전 `check`)
 python3 tools/dots_pilot.py vm-backup sync-anchor --json  # 읽기 전용 VM 원장 외장 앵커 이중검증 백업
 python3 tools/dots_pilot.py doctor
-python3 tools/dots_pilot.py once           # 1회 점검·깨우기(단일 인스턴스 flock + nonce 인증 sentinel)
+python3 tools/dots_pilot.py once           # 1회 점검·깨우기(단일 인스턴스 잠금 + nonce 인증 sentinel)
 python3 tools/dots_pilot.py render-service --target launchd  # 서비스 파일 출력만 (자동 설치 없음)
 python3 tools/subdots.py install-host-hooks --target antigravity --mode dots-only  # 로컬 Antigravity/Claude 훅 설치
 ```

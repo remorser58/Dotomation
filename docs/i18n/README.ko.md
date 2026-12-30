@@ -14,6 +14,8 @@ Dotomation은 Dots 에이전트의 협업, 작업 맥락 보존, 증거에 따�
 
 ## 시작하기
 
+네 도구는 Windows 10·11, macOS, Linux에서 각각 실행할 수 있습니다. Windows에서는 PowerShell이나 명령 프롬프트에서 `py -B tools/dots.py --help`로 시작하세요. 도구가 출력하는 명령은 PowerShell용입니다. 로컬 모니터링에는 PATH의 `sh` 또는 Git for Windows가 필요합니다. `render-service --target windows`는 작업 스케줄러용 XML만 출력합니다.
+
 [메인 README](../../README.md)의 모드 비교부터 읽고 선택한 모드 안내로 이동하세요. 표준 라이브러리 도구에는 Python 3.9 이상이 필요합니다. 사용 권한이 있는 호스트와 에이전트 경로만 설정합니다.
 
 ## 지원 범위와 제약
