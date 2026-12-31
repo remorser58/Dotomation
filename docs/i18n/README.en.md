@@ -14,6 +14,8 @@ Dotomation is a Python toolkit for coordinating Dots agents, preserving work con
 
 ## Getting started
 
+The four standalone tools run on Windows 10 and 11, macOS and Linux. On Windows, try `py -B tools/dots.py --help` from PowerShell or cmd. Paste commands printed by the tools into PowerShell. Local monitoring requires `sh` on PATH or Git for Windows. `render-service --target windows` prints Task Scheduler XML without installing a task.
+
 Start with the mode comparison in the [main README](../../README.md), then read the matching mode guide. Python 3.9+ is required by the standard-library tools. Configure only the hosts and agent routes you are authorized to use.
 
 ## Support and limits

@@ -5,7 +5,6 @@ import argparse
 import base64
 import contextlib
 import datetime
-import fcntl
 import hashlib
 import http.server
 import io
@@ -32,7 +31,17 @@ from unittest import mock
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS_DIR)
 import dots_pilot as dp
+fcntl = dp.fcntl
 import dots as dots_tool  # argv_for: how dots.py watch fills the pilot's hook templates
+
+
+def setUpModule():
+    home = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(home.cleanup)
+    isolation = mock.patch.dict(os.environ, {"OMATION_MEMORY_WRITER": "off", "DOTS_ASIDE": "",
+                                             "USERPROFILE": home.name, "HOME": home.name})
+    isolation.start()
+    unittest.addModuleCleanup(isolation.stop)
 
 
 def run_pilot(args, pilot_dir, env_extra=None, stdin_text=None):
@@ -41,7 +50,7 @@ def run_pilot(args, pilot_dir, env_extra=None, stdin_text=None):
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if env_extra:
         env.update(env_extra)
-    return subprocess.run(cmd, env=env, input=stdin_text, capture_output=True, text=True, timeout=60)
+    return subprocess.run(cmd, env=env, input=stdin_text, capture_output=True, text=True, encoding="utf-8", timeout=60)
 
 
 def _read_json(path):
@@ -105,10 +114,16 @@ class DotsPilotTests(unittest.TestCase):
         ], self.pilot_dir)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("PILOT_INIT", res.stdout)
-        self.assertEqual(stat.S_IMODE(os.stat(self.pilot_dir).st_mode), 0o700)
+        if dp.WINDOWS:
+            self.assertTrue(dp.fs.is_private(self.pilot_dir))
+        else:
+            self.assertEqual(stat.S_IMODE(os.stat(self.pilot_dir).st_mode), 0o700)
 
         cfg_path = os.path.join(self.pilot_dir, "config.json")
-        self.assertEqual(stat.S_IMODE(os.stat(cfg_path).st_mode), 0o600)
+        if dp.WINDOWS:
+            self.assertTrue(dp.fs.is_private(cfg_path))
+        else:
+            self.assertEqual(stat.S_IMODE(os.stat(cfg_path).st_mode), 0o600)
         cfg = _read_json(cfg_path)
         self.assertEqual(cfg["preset"], "research-3track")
         self.assertEqual([t["track"] for t in cfg["tracks"]], ["research", "ontology", "authoring"])
@@ -136,11 +151,16 @@ class DotsPilotTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(ops2, "loops", "DOT-B", f"{tr}.contract.json")))
 
         # Doctor fails if config.json perms become 0o644
-        os.chmod(cfg_path, 0o644)
+        if dp.WINDOWS:
+            # A replacement from the ordinary temp folder has an inherited, non-private ACL.
+            broad = shutil.copyfile(cfg_path, os.path.join(self.tmp, "broad.json"))
+            os.replace(broad, cfg_path)
+        else:
+            os.chmod(cfg_path, 0o644)
         bad_doc = run_pilot(["doctor"], self.pilot_dir)
         self.assertEqual(bad_doc.returncode, 2)
         self.assertIn("FAIL config_json", bad_doc.stdout)
-        os.chmod(cfg_path, 0o600)
+        dp.fs.protect(cfg_path) if dp.WINDOWS else os.chmod(cfg_path, 0o600)
 
         # Aside validation refuses non-chatgpt dots URLs and non-loopback CDP
         with self.assertRaises(ValueError):
@@ -413,7 +433,12 @@ class DotsPilotTests(unittest.TestCase):
             with contextlib.suppress(OSError):
                 conn, _ = redir_sock.accept()
                 with conn:
-                    conn.recv(4096)
+                    body = conn.recv(4096)
+                    while not body.endswith(b"{}"):
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            return
+                        body += chunk
                     conn.sendall(
                         b"HTTP/1.1 302 Found\r\nLocation: https://evil.example/stolen\r\nContent-Length: 0\r\n\r\n"
                     )
@@ -466,6 +491,17 @@ class DotsPilotTests(unittest.TestCase):
                         self.assertIsNone(served)
                     finally:
                         t.join(timeout=5)
+
+    def test_task_scheduler_runs_the_current_interpreter_without_elevation(self):
+        folder = os.path.join(self.tmp, "작업 & state")
+        res = run_pilot(["render-service", "--target", "windows", "--interval", "87"], folder)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        task = ET.fromstring(res.stdout)
+        self.assertEqual(task.findtext(".//{*}Command"), sys.executable)
+        self.assertEqual(task.findtext(".//{*}RunLevel"), "LeastPrivilege")
+        self.assertEqual(task.findtext(".//{*}Arguments"), subprocess.list2cmdline(
+            ["-B", dp.__file__, "--pilot-dir", dp._resolve_safe_pilot_path(folder), "run", "--interval", "87"]))
+        self.assertFalse(os.path.exists(folder))
 
     def test_render_service_and_loopback_cdp_aside(self):
         run_pilot(["init", "--dot", "REM17", "--project", "p", "--ops-base", self.ops_base], self.pilot_dir)
@@ -561,7 +597,7 @@ class DotsPilotTests(unittest.TestCase):
 
         tmp_pilot_ctx = None
         pilot_path = self.pilot_dir
-        if os.path.isdir("/tmp"):
+        if not dp.WINDOWS and os.path.isdir("/tmp"):
             tmp_pilot_ctx = tempfile.TemporaryDirectory(dir="/tmp", prefix="dots_pilot_sys_")
             pilot_path = os.path.join(tmp_pilot_ctx.name, "pilot")
         try:
@@ -587,7 +623,7 @@ class DotsPilotTests(unittest.TestCase):
             self.assertIn("DOCTOR PASS dots_monitor_py_pin", doc.stdout)
 
             leaf_link = os.path.join(self.tmp, "pilot_link")
-            os.symlink(resolved_pilot, leaf_link)
+            os.symlink(resolved_pilot, leaf_link, target_is_directory=True)
             bad_leaf_doc = run_pilot(["doctor"], leaf_link)
             self.assertEqual(bad_leaf_doc.returncode, 2)
             self.assertIn("FAIL pilot_dir", bad_leaf_doc.stdout)
@@ -719,7 +755,7 @@ class DotsPilotTests(unittest.TestCase):
             fail_dots = os.path.join(self.tmp, "dots_fail.py")
             fail_src = "import sys\nprint('boom sk-secret1234567890', file=sys.stderr)\nsys.exit(2)\n"
             pathlib.Path(fail_dots).write_text(fail_src, encoding="utf-8")
-            fail_sha = hashlib.sha256(fail_src.encode("utf-8")).hexdigest()
+            fail_sha = hashlib.sha256(pathlib.Path(fail_dots).read_bytes()).hexdigest()
             p3_cfg_path = os.path.join(p3, "config.json")
             p3_cfg = _read_json(p3_cfg_path)
             p3_cfg["dots_py"] = fail_dots
@@ -746,7 +782,7 @@ class DotsPilotTests(unittest.TestCase):
 
             # Version alignment, ANSI/quoted/PGP redaction, systemd escaping & injection block,
             # non-dict/corrupt JSON guards, and read-only status
-            self.assertEqual(dp.VERSION, "1.8.0")
+            self.assertEqual(dp.VERSION, "1.8.1")
             self.assertEqual(dp._redact_text("Bearer \x1b[31msecret1234567890abcdef\x1b[0m"), "[REDACTED]")
             self.assertEqual(dp._redact_text('API_KEY="tok part2 secret"'), "[REDACTED]")
             self.assertEqual(
@@ -768,7 +804,7 @@ class DotsPilotTests(unittest.TestCase):
             badjson_src = "import sys\nprint('[]')\nsys.exit(0)\n"
             pathlib.Path(badjson_dots).write_text(badjson_src, encoding="utf-8")
             p3_cfg["dots_py"] = badjson_dots
-            p3_cfg["dots_sha256"] = hashlib.sha256(badjson_src.encode("utf-8")).hexdigest()
+            p3_cfg["dots_sha256"] = hashlib.sha256(pathlib.Path(badjson_dots).read_bytes()).hexdigest()
             _write_json(p3_cfg_path, p3_cfg)
 
             once_badjson = run_pilot(["once"], p3)
@@ -829,7 +865,7 @@ class DotsPilotTests(unittest.TestCase):
                 "dot": "REM17",
                 "ops_base": 123,
                 "dots_py": badjson_dots,
-                "dots_sha256": hashlib.sha256(badjson_src.encode("utf-8")).hexdigest(),
+                "dots_sha256": hashlib.sha256(pathlib.Path(badjson_dots).read_bytes()).hexdigest(),
             })
             bad_ops_st = run_pilot(["status", "--json"], p3)
             self.assertEqual(bad_ops_st.returncode, 0, bad_ops_st.stderr)
@@ -988,7 +1024,7 @@ class DotsPilotTests(unittest.TestCase):
                 "loop", "ack", cfg["dot"], "review", "--agent", "r-cust", "--profile-sha", br_cust["profile"]["sha256"],
             ],
             env=dict(os.environ, DOTS_OPS_BASE=self.ops_base),
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, encoding="utf-8", check=False,
         )
         self.assertEqual(ack_res.returncode, 0, ack_res.stderr)
 
@@ -1042,7 +1078,10 @@ class DotsPilotTests(unittest.TestCase):
         self.assertEqual(updated_doc["goal"], {"enabled": False, "model": "approved-placeholder"})
         self.assertEqual(updated_doc["mcp"]["extra"], 42)
         self.assertEqual(updated_doc["mcp"]["instructions"], rdoc["text"])
-        self.assertEqual(stat.S_IMODE(os.lstat(wgpt_cfg).st_mode), 0o600)
+        if dp.WINDOWS:
+            self.assertTrue(dp.fs.is_private(wgpt_cfg))
+        else:
+            self.assertEqual(stat.S_IMODE(os.lstat(wgpt_cfg).st_mode), 0o600)
 
         chk_after = run_pilot(
             ["wgpt-instructions", "check", "--config", wgpt_cfg, "--dot", "REV18", "--project", "app", "--json"],
@@ -1065,6 +1104,9 @@ class DotsPilotTests(unittest.TestCase):
             "    return (root / 'uuid.txt').read_text().strip()\n"
             "def inspect(root):\n"
             "    return json.loads((root / 'jobs.json').read_text())\n"
+            "if __name__ == '__main__':\n"
+            "    import sys\n"
+            "    print(json.dumps(sys.argv[1:]))\n"
         )
         pathlib.Path(rec_script).write_text(rec_code, encoding="utf-8")
         rec_sha = dp._sha256_file(rec_script)
@@ -1122,22 +1164,26 @@ class DotsPilotTests(unittest.TestCase):
         sync1 = json.loads(run_pilot(["vm-backup", "sync-anchor", "--json"], self.pilot_dir).stdout)
         self.assertTrue(sync1["ok"])
         self.assertEqual(sync1["job_count"], 1)
-        self.assertTrue(any(f.endswith("/job-job-vm-1.json") for f in sync1["job_files"]))
+        self.assertTrue(any(os.path.basename(f) == "job-job-vm-1.json" for f in sync1["job_files"]))
         st2 = json.loads(run_pilot(["vm-backup", "status", "--json"], self.pilot_dir).stdout)
         self.assertEqual(st2["parity"], "MATCH")
 
         # Loose permissions on anchor.json (0644) must not be trusted -> status falls back to ANCHOR_MISSING/DRIFT
-        os.chmod(sync1["anchor_path"], 0o644)
+        if dp.WINDOWS:
+            broad = shutil.copyfile(sync1["anchor_path"], os.path.join(self.tmp, "broad.json"))
+            os.replace(broad, sync1["anchor_path"])
+        else:
+            os.chmod(sync1["anchor_path"], 0o644)
         st_loose = json.loads(run_pilot(["vm-backup", "status", "--json"], self.pilot_dir).stdout)
         self.assertNotEqual(st_loose["parity"], "MATCH")
-        os.chmod(sync1["anchor_path"], 0o600)
+        dp.fs.protect(sync1["anchor_path"]) if dp.WINDOWS else os.chmod(sync1["anchor_path"], 0o600)
 
         # Job named 'anchor' must not collide with anchor.json
         _write_json(jobs_file, {
             "anchor": {"phase": "ACTIVE", "rev": 1, "head": "h-anc", "attempt": 0}
         })
         sync_anc = json.loads(run_pilot(["vm-backup", "sync-anchor", "--json"], self.pilot_dir).stdout)
-        self.assertTrue(any(f.endswith("/job-anchor.json") for f in sync_anc["job_files"]))
+        self.assertTrue(any(os.path.basename(f) == "job-anchor.json" for f in sync_anc["job_files"]))
         self.assertEqual(json.loads(run_pilot(["vm-backup", "status", "--json"], self.pilot_dir).stdout)["parity"], "MATCH")
 
         # Adversarial rev/attempt/store_uuid in ledger rejected in restore-cmd
@@ -1150,8 +1196,18 @@ class DotsPilotTests(unittest.TestCase):
             "job-vm-1": {"phase": "ACTIVE", "rev": 2, "head": "abc123head", "attempt": 1, "stage": "prep", "next_stage": "render"}
         })
 
+        def preview_args(response):
+            [cmd] = [s for s in response["commands"] if " preview " in s]
+            if dp.WINDOWS:
+                argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd + "; exit $LASTEXITCODE"]
+            else:
+                argv = [sys.executable] + shlex.split(cmd)[1:]
+            run = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return json.loads(run.stdout)
+
         rcmd = json.loads(run_pilot(["vm-backup", "restore-cmd", "--job", "job-vm-1", "--json"], self.pilot_dir).stdout)
-        self.assertTrue(any("preview job-vm-1 2 1 job-vm-1-preview" in c for c in rcmd["commands"]))
+        self.assertEqual(preview_args(rcmd), ["preview", "job-vm-1", "2", "1", "job-vm-1-preview"])
 
         # Live recovery.py inspect() 'revision' schema + dotted/colon job ID preview_name sanitization + --no-apply-tracks
         _write_json(jobs_file, {
@@ -1160,9 +1216,9 @@ class DotsPilotTests(unittest.TestCase):
         st_rev = json.loads(run_pilot(["vm-backup", "status", "--json"], self.pilot_dir).stdout)
         self.assertEqual(st_rev["jobs"]["job.vm:1"]["rev"], 4)
         rcmd_dot = json.loads(run_pilot(["vm-backup", "restore-cmd", "--job", "job.vm:1", "--json"], self.pilot_dir).stdout)
-        self.assertTrue(any("preview job.vm:1 4 2 job-vm-1-preview" in c for c in rcmd_dot["commands"]))
+        self.assertEqual(preview_args(rcmd_dot), ["preview", "job.vm:1", "4", "2", "job-vm-1-preview"])
         rcmd_ok = json.loads(run_pilot(["vm-backup", "restore-cmd", "--job", "job.vm:1", "--preview-name", "good_prev-1", "--json"], self.pilot_dir).stdout)
-        self.assertTrue(any("preview job.vm:1 4 2 good_prev-1" in c for c in rcmd_ok["commands"]))
+        self.assertEqual(preview_args(rcmd_ok), ["preview", "job.vm:1", "4", "2", "good_prev-1"])
         self.assertNotEqual(run_pilot(["vm-backup", "restore-cmd", "--job", "job.vm:1", "--preview-name", ""], self.pilot_dir).returncode, 0)
         self.assertNotEqual(run_pilot(["vm-backup", "restore-cmd", "--job", "job.vm:1", "--preview-name", "-bad"], self.pilot_dir).returncode, 0)
 
@@ -1436,7 +1492,7 @@ class DotsPilotTests(unittest.TestCase):
         told = _lines(notes)
         self.assertEqual(len(told), 1, told)
         self.assertTrue(told[0].startswith("[INSTRUCTIONS_OWNER_TEXT DOT-A] "), told[0])
-        self.assertIn(f"wgpt-instructions apply --config {wcfg}", told[0])
+        self.assertIn(f"wgpt-instructions apply --config {dp._shell_quote(wcfg)}", told[0])
 
     def test_owner_text_is_told_once_per_text_however_many_cooldowns_pass(self):
         data_dir, _served, restarts, notes = self._instructions_daemon("x", "x", reapply=True)
@@ -1455,7 +1511,7 @@ class DotsPilotTests(unittest.TestCase):
         self.assertEqual(len(told), 2, told)
         for line in told:
             self.assertTrue(line.startswith("[INSTRUCTIONS_OWNER_TEXT DOT-A] "), line)
-            self.assertIn(f"wgpt-instructions apply --config {wcfg}", line)
+            self.assertIn(f"wgpt-instructions apply --config {dp._shell_quote(wcfg)}", line)
             self.assertIn("daemon_health.reapply_instructions to false", line)
         self.assertEqual(_lines(restarts), [])
 
@@ -1472,6 +1528,8 @@ class DotsPilotTests(unittest.TestCase):
     def test_stale_instructions_that_cannot_be_rewritten_are_told_once(self):
         data_dir, served, restarts, notes = self._instructions_daemon("x", "x", reapply=True)
         _render, before_bytes = self._older_render(data_dir, served)
+        if dp.WINDOWS:
+            os.chmod(os.path.join(data_dir, "config.json"), stat.S_IREAD)
         os.chmod(data_dir, 0o500)   # config.json readable, its folder not writable: no backup, no replace
         try:
             for _ in range(2):
@@ -1479,6 +1537,8 @@ class DotsPilotTests(unittest.TestCase):
                 self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         finally:
             os.chmod(data_dir, 0o700)   # before tearDown removes the tree
+            if dp.WINDOWS:
+                os.chmod(os.path.join(data_dir, "config.json"), stat.S_IWRITE)
         told = _lines(notes)
         self.assertEqual(len(told), 1, told)
         self.assertTrue(told[0].startswith("[INSTRUCTIONS_STALE DOT-A] "), told[0])
@@ -1539,7 +1599,7 @@ class DotsPilotTests(unittest.TestCase):
 
         def start_daemon(*extra):
             proc = subprocess.Popen([sys.executable, daemon_py, *extra], stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, text=True)
+                                    stdout=subprocess.PIPE, text=True, encoding="utf-8")
             self.addCleanup(proc.stdout.close)
             self.addCleanup(proc.wait, 10)
             self.addCleanup(proc.stdin.close)
@@ -1564,6 +1624,16 @@ class DotsPilotTests(unittest.TestCase):
             self.assertEqual({c["check"]: c["ok"] for c in doc["checks"]}["wgpt_terminal"], heal)
 
     def test_daemon_process_tree_fails_closed_and_exempts_only_its_direct_helpers(self):
+        if dp.WINDOWS:
+            children, pids = dp.fs.process_table()
+            self.assertIn(os.getpid(), pids)
+            with mock.patch.object(dp.fs, "process_table", return_value=({}, set())):
+                self.assertIsNone(dp._wgpt_command_processes(100)[0])
+            with mock.patch.object(dp.fs, "process_table", return_value=({100: [(101, "python")]}, {100, 101})):
+                self.assertEqual(dp._wgpt_command_processes(100)[0], ["python"])
+            posix = mock.patch.object(dp, "WINDOWS", False)
+            posix.start()
+            self.addCleanup(posix.stop)
         argvs = []
 
         def ps_says(stdout):
@@ -1615,9 +1685,11 @@ class DotsPilotTests(unittest.TestCase):
         self.assertIn("[PILOT_STOPPED DOT-A]", told[0])
         checks = {c["check"]: c for c in json.loads(run_pilot(["doctor", "--json"], self.pilot_dir).stdout)["checks"]}
         self.assertFalse(checks["dots_py_pin"]["ok"])
-        repin = shlex.split(checks["dots_py_pin"]["detail"].split("re-pin: ", 1)[1])
-        self.assertEqual(repin, shlex.split(told[0].split("re-pin: ", 1)[1]))
-        fixed = subprocess.run([sys.executable] + repin[1:], capture_output=True, text=True, timeout=60)
+        repin = checks["dots_py_pin"]["detail"].split("re-pin: ", 1)[1]
+        self.assertEqual(repin, told[0].split("re-pin: ", 1)[1])
+        argv = (["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", repin + "; exit $LASTEXITCODE"]
+                if dp.WINDOWS else [sys.executable] + shlex.split(repin)[1:])
+        fixed = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(fixed.returncode, 0, fixed.stdout + fixed.stderr)
         cfg = _read_json(os.path.join(self.pilot_dir, "config.json"))
         self.assertEqual(cfg["chat"]["command"], _append_cmd(chat_log))
@@ -1703,7 +1775,7 @@ class DotsPilotTests(unittest.TestCase):
 
         def dots(*args, code=0):
             proc = subprocess.run([sys.executable, "-B", os.path.join(TOOLS_DIR, "dots.py"), *args], env=env,
-                                  capture_output=True, text=True, timeout=60)
+                                  capture_output=True, text=True, encoding="utf-8", timeout=60)
             self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
             return proc.stdout
 
@@ -1749,7 +1821,7 @@ class DotsPilotTests(unittest.TestCase):
         _write_json(dots_json, dict(_read_json(dots_json), watch={"after_min": 0, "notify_after_min": 0}))
         os.makedirs(os.path.join(self.ops_base, "p", "mail"), exist_ok=True)
         sent = subprocess.run([sys.executable, "-B", old, "send", "p", "agent-1", "review", "t1"], input="look", env=env,
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(sent.returncode, 0, sent.stdout + sent.stderr)
         notes = os.path.join(self.tmp, "notes.log")
         cfg_path = os.path.join(self.pilot_dir, "config.json")
@@ -1772,7 +1844,7 @@ class DotsPilotTests(unittest.TestCase):
                         self.pilot_dir)
         self.assertEqual(res.returncode, 0, res.stderr)
         cfg_path = os.path.join(self.pilot_dir, "config.json")
-        saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGBREAK if dp.WINDOWS else signal.SIGHUP)}
         self.addCleanup(lambda: [signal.signal(s, h) for s, h in saved.items()])
         seen = []
 
@@ -1890,6 +1962,7 @@ class DotsPilotTests(unittest.TestCase):
 
     # -- owner case 3: a PrivateTmp daemon's socket is reached through its mount namespace ----------------------
 
+    @unittest.skipIf(os.name == "nt", "Linux systemd PrivateTmp mount namespace and /proc")
     def test_terminal_reaches_a_private_tmp_daemon_through_its_mount_namespace(self):
         _state, cfg_path = self._fake_wgpt_daemon(exited=1)
         cfg = _read_json(cfg_path)

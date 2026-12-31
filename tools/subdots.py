@@ -45,7 +45,6 @@ if __name__ == "__main__" and sys.path:
 import argparse
 import contextlib
 import datetime
-import fcntl
 import fnmatch
 import hashlib
 import hmac
@@ -75,7 +74,553 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "1.8.0"
+# BEGIN WINDOWS SUPPORT (identical in all four standalone tools)
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    def _windows_support():
+        import ctypes as c
+        from ctypes import wintypes as w
+        import contextlib
+        import functools
+        import msvcrt
+        import os
+        import pathlib
+        import stat
+        import subprocess
+        import sys
+        import types
+        import time
+        import weakref
+
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        security = c.WinDLL("advapi32", use_last_error=True)
+        PTR = c.c_void_p
+        kernel.CreateFileW.restype = kernel.OpenProcess.restype = kernel.CreateJobObjectW.restype = PTR
+        kernel.GetCurrentProcess.restype = kernel.CreateToolhelp32Snapshot.restype = kernel.OpenThread.restype = PTR
+        kernel.LocalFree.argtypes = kernel.CloseHandle.argtypes = [PTR]
+
+
+        def check(result):
+            if not result:
+                raise c.WinError(c.get_last_error())
+            return result
+
+
+        @functools.lru_cache(None)
+        def user_sid(info_class=1):
+            token = PTR()
+            check(security.OpenProcessToken(PTR(kernel.GetCurrentProcess()), 8, c.byref(token)))
+            try:
+                size = w.DWORD()
+                security.GetTokenInformation(token, info_class, None, 0, c.byref(size))
+                info = c.create_string_buffer(size.value)
+                check(security.GetTokenInformation(token, info_class, info, len(info), c.byref(w.DWORD())))
+                return sid_string(PTR.from_buffer(info))
+            finally:
+                kernel.CloseHandle(token)
+
+
+        def sid_string(sid):
+            value = w.LPWSTR()
+            check(security.ConvertSidToStringSidW(sid, c.byref(value)))
+            try:
+                return value.value
+            finally:
+                kernel.LocalFree(value)
+
+
+        def acl_info(path):
+            owner, acl, descriptor = PTR(), PTR(), PTR()
+            error = security.GetNamedSecurityInfoW(os.fspath(path), 1, 5, c.byref(owner), None, c.byref(acl),
+                                                   None, c.byref(descriptor))
+            if error:
+                raise c.WinError(error)
+            try:
+                # An elevated token may assign its default owner group to newly created files.
+                # The sole full-control ACE must still name the user, never that group.
+                if sid_string(owner) not in (user_sid(), user_sid(4)):  # TokenUser, TokenOwner
+                    raise PermissionError(f"owner mismatch: {path}")
+                if not acl or w.WORD.from_address(acl.value + 4).value != 1:
+                    return False
+                ace = PTR()
+                check(security.GetAce(acl, 0, c.byref(ace)))
+                return (c.c_byte.from_address(ace.value).value == 0
+                        and sid_string(PTR(ace.value + 8)) == user_sid()
+                        and w.DWORD.from_address(ace.value + 4).value == 0x1F01FF
+                        and (not os.path.isdir(path) or c.c_byte.from_address(ace.value + 1).value & 3 == 3))
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def is_private(path):
+            try:
+                validate_path(path)
+                return acl_info(path)
+            except OSError:
+                return False
+
+
+        def protect(path):
+            """Install a protected DACL with one full-control ACE for the current user."""
+            validate_path(path)
+            if acl_info(path):
+                return
+            flags = "OICI" if os.path.isdir(path) else ""
+            descriptor, acl = PTR(), PTR()
+            sddl = f"D:P(A;{flags};FA;;;{user_sid()})"
+            check(security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, c.byref(descriptor), None))
+            try:
+                check(security.GetSecurityDescriptorDacl(descriptor, c.byref(w.BOOL()), c.byref(acl), c.byref(w.BOOL())))
+                error = security.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, acl, None)
+                if error:
+                    raise c.WinError(error)
+            finally:
+                kernel.LocalFree(descriptor)
+            if not acl_info(path):
+                raise PermissionError(f"cannot secure {path}")
+
+
+        def validate_path(path):
+            p = pathlib.Path(path).absolute()
+            if len(p.drive) != 2:
+                raise ValueError("expected a local drive")
+            for entry in (*reversed(p.parents), p):
+                if entry.name and reserved_name(entry.name):
+                    raise ValueError(f"invalid Windows path: {entry}")
+                try:
+                    st = os.lstat(entry)
+                except FileNotFoundError:
+                    break
+                if st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise OSError(f"refusing symlink or reparse point: {entry}")
+
+
+        # Directory handles omit FILE_SHARE_DELETE so a traversed directory cannot be renamed.
+        O_DIRECTORY = 1 << 28
+        O_NONBLOCK = 0
+
+
+        def at(path, dir_fd):
+            if dir_fd is None:
+                return os.fspath(path)
+            if not path or reserved_name(path) or any(ch in path for ch in "\\/"):
+                raise ValueError(f"invalid child name: {path}")
+            buf = c.create_unicode_buffer(32768)
+            check(kernel.GetFinalPathNameByHandleW(PTR(msvcrt.get_osfhandle(dir_fd)), buf, len(buf), 0))
+            return os.path.join(buf.value[4:], path)
+
+
+        class SecurityAttributes(c.Structure):
+            _fields_ = [("length", w.DWORD), ("descriptor", PTR), ("inherit", w.BOOL)]
+
+
+        @contextlib.contextmanager
+        def private_attributes(directory=False):
+            sid = user_sid()
+            descriptor = PTR()
+            sddl = f"O:{sid}D:P(A;{'OICI' if directory else ''};FA;;;{sid})"
+            check(security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, c.byref(descriptor), None))
+            try:
+                yield c.byref(SecurityAttributes(c.sizeof(SecurityAttributes), descriptor, False))
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def private_dir(path):
+            validate_path(path)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with private_attributes(directory=True) as attrs:
+                if not kernel.CreateDirectoryW(path, attrs):
+                    if c.get_last_error() != 183 or not os.path.isdir(path):
+                        raise c.WinError(c.get_last_error())
+            protect(path)
+
+
+        def open(path, flags, mode=0o777, *, dir_fd=None):
+            path = at(path, dir_fd)
+            validate_path(path)
+            directory = bool(flags & O_DIRECTORY)
+            private = bool(flags & os.O_CREAT) and mode == 0o600
+            access = 0x80 if directory else 0x80000000  # FILE_READ_ATTRIBUTES or GENERIC_READ
+            if flags & os.O_RDWR:
+                access |= 0x40000000
+            elif flags & os.O_WRONLY:
+                access = 0x40000000
+            creation = (1 if flags & os.O_EXCL else 4) if flags & os.O_CREAT else 3
+            attributes = 0x00200000 | (0x02000000 if directory else 0)  # OPEN_REPARSE_POINT, BACKUP_SEMANTICS
+            with (private_attributes() if private else contextlib.nullcontext()) as attrs:
+                handle = kernel.CreateFileW(path, access, 3, attrs, creation, attributes, None)
+                if handle == PTR(-1).value:
+                    raise c.WinError(c.get_last_error())
+            try:
+                tag = (w.DWORD * 2)()
+                check(kernel.GetFileInformationByHandleEx(PTR(handle), 9, tag, c.sizeof(tag)))
+                if tag[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise OSError(f"refusing reparse point: {path}")
+                if directory != bool(tag[0] & stat.FILE_ATTRIBUTE_DIRECTORY):
+                    raise OSError(f"wrong file type: {path}")
+                fd = msvcrt.open_osfhandle(handle, os.O_BINARY | (flags & (os.O_RDWR | os.O_WRONLY | os.O_APPEND)))
+            except BaseException:
+                kernel.CloseHandle(handle)
+                raise
+            try:
+                held = os.fstat(fd)
+                if not os.path.samestat(held, os.lstat(path)):
+                    raise OSError(f"file changed during open: {path}")
+                if not directory and flags & (os.O_RDWR | os.O_WRONLY):
+                    if held.st_nlink != 1:
+                        raise OSError(f"refusing hardlink: {path}")
+                    if private:
+                        protect(path)
+                    elif flags & os.O_CREAT:
+                        acl_info(path)  # Also reject an append to a file owned by another user.
+                return fd
+            except BaseException:
+                os.close(fd)
+                raise
+
+
+        def lstat(path, *, dir_fd=None):
+            target = at(path, dir_fd)
+            validate_path(target)
+            return os.lstat(target)
+
+
+        def mkdir(path, mode, *, dir_fd):
+            os.mkdir(at(path, dir_fd), mode)
+
+
+        def unlink(path, *, dir_fd):
+            os.unlink(at(path, dir_fd))
+
+
+        def replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+            src, dst = at(src, src_dir_fd), at(dst, dst_dir_fd)
+            validate_path(src)
+            validate_path(dst)
+            for attempt in range(10):
+                try:
+                    return os.replace(src, dst)
+                except PermissionError as exc:
+                    if exc.winerror not in (5, 32) or attempt == 9:
+                        raise
+                    time.sleep(0.01)
+
+
+        LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+
+
+        def flock(file, operation):
+            fd = file if isinstance(file, int) else file.fileno()
+            handle = PTR(msvcrt.get_osfhandle(fd))
+            # Reserve a byte beyond EOF. Windows locks would otherwise block ordinary readers.
+            class Overlapped(c.Structure):
+                _fields_ = [("internal", PTR), ("high", PTR), ("offset", w.DWORD),
+                            ("offset_high", w.DWORD), ("event", PTR)]
+
+            overlapped = c.byref(Overlapped(offset_high=1 << 28))
+            if operation == LOCK_UN:
+                check(kernel.UnlockFileEx(handle, 0, 1, 0, overlapped))
+            elif not kernel.LockFileEx(handle, 3, 0, 1, 0, overlapped):
+                if c.get_last_error() == 33:
+                    raise BlockingIOError("file busy")
+                raise c.WinError(c.get_last_error())
+
+
+        def pid_alive(pid):
+            if not 0 < pid <= 0xffffffff:
+                return False
+            handle = kernel.OpenProcess(0x100000, False, pid)
+            if not handle:
+                return c.get_last_error() == 5
+            try:
+                return kernel.WaitForSingleObject(PTR(handle), 0) == 258
+            finally:
+                kernel.CloseHandle(handle)
+
+
+        def probe_pid(pid):
+            if not pid_alive(pid):
+                raise ProcessLookupError(pid)
+
+
+        class JobLimits(c.Structure):
+            _fields_ = [("process_time", c.c_longlong), ("job_time", c.c_longlong), ("flags", w.DWORD),
+                        ("min_ws", c.c_size_t), ("max_ws", c.c_size_t), ("active", w.DWORD),
+                        ("affinity", c.c_size_t), ("priority", w.DWORD), ("scheduling", w.DWORD),
+                        ("io_counters", c.c_ulonglong * 6), ("memory_limits", c.c_size_t * 4)]
+
+
+        def resume_child(pid):
+            # Popen closes the initial thread handle. A suspended process has only its initial thread.
+            class ThreadEntry(c.Structure):
+                _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("tid", w.DWORD), ("pid", w.DWORD),
+                            ("priority", w.LONG), ("delta", w.LONG), ("flags", w.DWORD)]
+
+            snapshot = PTR(kernel.CreateToolhelp32Snapshot(4, 0))
+            if snapshot.value == PTR(-1).value:
+                raise c.WinError(c.get_last_error())
+            try:
+                entry = ThreadEntry(c.sizeof(ThreadEntry))
+                check(kernel.Thread32First(snapshot, c.byref(entry)))
+                while entry.pid != pid:
+                    check(kernel.Thread32Next(snapshot, c.byref(entry)))
+                thread = PTR(check(kernel.OpenThread(2, False, entry.tid)))
+                try:
+                    if kernel.ResumeThread(thread) == -1:
+                        raise c.WinError(c.get_last_error())
+                finally:
+                    kernel.CloseHandle(thread)
+            finally:
+                kernel.CloseHandle(snapshot)
+
+
+        class GroupProcess(subprocess.Popen):
+            """Assign the suspended child to a kill-on-close job before it can spawn descendants."""
+            def __init__(self, *args, **kwargs):
+                self.job = PTR(check(kernel.CreateJobObjectW(None, None)))
+                self._close_job = weakref.finalize(self, kernel.CloseHandle, self.job)
+                limits = JobLimits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                check(kernel.SetInformationJobObject(self.job, 9, c.byref(limits), c.sizeof(limits)))
+                super().__init__(*args, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | 4, **kwargs)
+                try:
+                    check(kernel.AssignProcessToJobObject(self.job, PTR(int(self._handle))))
+                    resume_child(self.pid)
+                except BaseException:
+                    self.kill()
+                    self.wait()
+                    raise
+
+            def kill_tree(self):
+                if self._close_job.alive:
+                    check(kernel.TerminateJobObject(self.job, 1))
+
+            def close_tree(self):
+                self._close_job()
+
+
+        def run_locked(args, *, pass_fds, env, **kwargs):
+            with contextlib.ExitStack() as stack:
+                if pass_fds:
+                    handle = msvcrt.get_osfhandle(pass_fds[-1])
+                    os.set_handle_inheritable(handle, True)
+                    stack.callback(os.set_handle_inheritable, handle, False)
+                    env["DOTS_RULES_LOCK_FD"] = str(handle)
+                    kwargs["startupinfo"] = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+                return subprocess.run(args, env=env, **kwargs)
+
+
+        @functools.lru_cache(None)
+        def inherited_fd(handle):
+            return msvcrt.open_osfhandle(handle, os.O_RDWR)
+
+
+        def process_table():
+            class Entry(c.Structure):
+                _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD), ("heap", PTR),
+                            ("module", w.DWORD), ("threads", w.DWORD), ("parent", w.DWORD),
+                            ("priority", w.LONG), ("flags", w.DWORD), ("name", w.WCHAR * 260)]
+
+            snapshot = PTR(kernel.CreateToolhelp32Snapshot(2, 0))
+            if snapshot.value == PTR(-1).value:
+                raise c.WinError(c.get_last_error())
+            try:
+                entry = Entry(c.sizeof(Entry))
+                check(kernel.Process32FirstW(snapshot, c.byref(entry)))
+                children = {}
+                seen = set()
+                while True:
+                    seen.add(entry.pid)
+                    name = entry.name.removesuffix(".exe")
+                    children.setdefault(entry.parent, []).append((entry.pid, name))
+                    if not kernel.Process32NextW(snapshot, c.byref(entry)):
+                        if c.get_last_error() != 18:
+                            raise c.WinError(c.get_last_error())
+                        return children, seen
+            finally:
+                kernel.CloseHandle(snapshot)
+
+
+        def process_birth(pid):
+            handle = PTR(check(kernel.OpenProcess(0x1000, False, pid)))
+            try:
+                times = [c.c_ulonglong() for _ in range(4)]
+                check(kernel.GetProcessTimes(handle, *(c.byref(t) for t in times)))
+                return times[0].value
+            finally:
+                kernel.CloseHandle(handle)
+
+
+        def split_command(command):
+            count = c.c_int()
+            parse = c.windll.shell32.CommandLineToArgvW
+            parse.restype = c.POINTER(w.LPWSTR)
+            argv = check(parse(command, c.byref(count)))
+            try:
+                return argv[:count.value]
+            finally:
+                kernel.LocalFree(argv)
+
+
+        def interruptible(call):
+            """Service console signals on the CLI thread while Winsock blocks in a long poll."""
+            from concurrent.futures import Future
+            import threading
+
+            def invoke(*args, **kwargs):
+                future = Future()
+
+                def run():
+                    try:
+                        future.set_result(call(*args, **kwargs))
+                    except BaseException as exc:
+                        future.set_exception(exc)
+
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                while thread.is_alive():
+                    thread.join(0.1)
+                return future.result()
+
+            return invoke
+
+
+        def rules_lock(path, timeout):
+            """One open file description, shared only via an inherited duplicate handle."""
+            validate_path(path)
+            deadline = time.monotonic() + timeout
+            waited = False
+            while True:
+                handle = kernel.CreateFileW(path, 0xC0000000, 0, None, 4, 0x00200000, None)
+                if handle != PTR(-1).value:
+                    fd = msvcrt.open_osfhandle(handle, os.O_RDWR)
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                        os.close(fd)
+                        raise OSError("unsafe dot-rules lock")
+                    return fd
+                if c.get_last_error() != 32 or time.monotonic() >= deadline:
+                    raise c.WinError(c.get_last_error())
+                if not waited:
+                    print(f"LOCK_WAIT {path}: another dot-rules run or init holds it", file=sys.stderr, flush=True)
+                    waited = True
+                time.sleep(0.05)
+
+
+        def inherited_rules_lock(handle, path):
+            buf = c.create_unicode_buffer(32768)
+            check(kernel.GetFinalPathNameByHandleW(PTR(handle), buf, len(buf), 0))
+            if os.path.normcase(buf.value[4:]) != os.path.normcase(os.path.realpath(path)):
+                raise OSError("inherited lock path mismatch")
+            # FileAccessInformation distinguishes a shared attributes-only handle from the writer.
+            access = w.DWORD()
+            status = (PTR * 2)()
+            result = c.WinDLL("ntdll").NtQueryInformationFile(PTR(handle), c.byref(status), c.byref(access), 4, 8)
+            if result != 0 or access.value & 3 != 3:
+                raise OSError("inherited lock requires file read and write access")
+            return inherited_fd(handle)
+
+
+        def copy_acl(source, destination):
+            acl, descriptor = PTR(), PTR()
+            error = security.GetNamedSecurityInfoW(os.fspath(source), 1, 4, None, None, c.byref(acl), None, c.byref(descriptor))
+            if error:
+                raise c.WinError(error)
+            try:
+                if not acl:
+                    raise PermissionError("missing file DACL")
+                error = security.SetNamedSecurityInfoW(os.fspath(destination), 1, 0x80000004, None, None, acl, None)
+                if error:
+                    raise c.WinError(error)
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def check_hook_parent(path, *, ancestor=False):
+            # Windows volume roots can belong to TrustedInstaller.
+            trusted = {user_sid(), "S-1-5-18", "S-1-5-32-544"}
+            sid, domain = c.create_string_buffer(68), c.create_unicode_buffer(256)
+            if security.LookupAccountNameW(None, r"NT SERVICE\TrustedInstaller", sid, c.byref(w.DWORD(len(sid))),
+                                           domain, c.byref(w.DWORD(len(domain))), c.byref(w.DWORD())):
+                trusted.add(sid_string(sid))
+            # Ancestors can allow sibling creation but must not allow path replacement.
+            unsafe = 0x500D0040 if ancestor else 0x500D0156
+            owner, acl, descriptor = PTR(), PTR(), PTR()
+            error = security.GetNamedSecurityInfoW(path, 1, 5, c.byref(owner), None, c.byref(acl), None, c.byref(descriptor))
+            if error:
+                raise c.WinError(error)
+            try:
+                if not acl or sid_string(owner) not in trusted:
+                    raise PermissionError("untrusted hook folder owner or DACL")
+                for index in range(w.WORD.from_address(acl.value + 4).value):
+                    ace = PTR()
+                    check(security.GetAce(acl, index, c.byref(ace)))
+                    kind = c.c_byte.from_address(ace.value).value
+                    if kind == 1 or c.c_byte.from_address(ace.value + 1).value & 8:  # deny or inherit-only
+                        continue
+                    if kind != 0 or (w.DWORD.from_address(ace.value + 4).value & unsafe
+                                     and sid_string(PTR(ace.value + 8)) not in trusted | {"S-1-3-4"}):
+                        raise PermissionError(f"untrusted write access to hook folder {path}")
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def reserved_name(name):
+            if name.endswith((" ", ".")) or any(ord(ch) < 32 or ch in ':*?"<>|' for ch in name):
+                return True
+            if hasattr(os.path, "isreserved"):
+                return os.path.isreserved(name)
+            return name.endswith((" ", ".")) or pathlib.PureWindowsPath(name).is_reserved()
+
+
+        def powershell_quote(value):
+            value = os.fspath(value)
+            # Windows PowerShell treats smart quotes as delimiters too. Keep control characters on one line.
+            if any(ord(ch) < 32 or ch in '"‘’‚‛' for ch in value):
+                import base64
+                data = base64.b64encode(value.encode()).decode("ascii")
+                return f"([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{data}')))"
+            return "'" + value.replace("'", "''") + "'"
+
+        return types.SimpleNamespace(**locals())
+
+    fs = fcntl = _windows_support()
+    if __name__ == "__main__":
+        for _stream in (sys.stdin, sys.stdout, sys.stderr):
+            if _stream is not None:
+                _stream.reconfigure(encoding="utf-8", newline=None if _stream is sys.stdin else "\n")
+else:
+    import fcntl
+    fs = os
+# END WINDOWS SUPPORT
+
+
+def _shell_quote(value):
+    return fs.powershell_quote(value) if WINDOWS else shlex.quote(value)
+
+
+def _python_command(script):
+    if WINDOWS:
+        return f"& {_shell_quote(sys.executable)} -B {_shell_quote(script)}"
+    return f"python3 {shlex.quote(script)}"
+
+
+def _on_success(first, second):
+    if WINDOWS:
+        return f"{first}; if ($LASTEXITCODE -eq 0) {{ {second} }}"
+    return f"{first} && {second}"
+
+
+def _is_link(path):
+    if WINDOWS:
+        try:
+            return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        except FileNotFoundError:
+            return False
+    return os.path.islink(path)
+
+
+VERSION = "1.8.1"
 PROTOCOL_VERSION = 1
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -201,7 +746,7 @@ ACTIONABLE_EVENT_TYPES = (
     "work_unassigned",
     "dot_limit",
 )
-SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+SIGNALS = (signal.SIGTERM, signal.SIGBREAK if WINDOWS else signal.SIGHUP, signal.SIGINT)
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "lease_ttl_s": 45.0,
@@ -561,22 +1106,42 @@ def _memory_managed_request(request_id: Any) -> bool:
     return isinstance(request_id, str) and request_id.startswith("bothub-")
 
 
+def _memory_writer_argv(path):
+    if not WINDOWS:
+        return [path]
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".py":
+        return [sys.executable, "-I", "-B", path]
+    if ext in (".ts", ".js"):
+        # On older Windows Python versions shutil.which prepends the working directory.
+        runtimes = ("bun.exe",) if ext == ".ts" else ("node.exe", "bun.exe")
+        for executable in runtimes:
+            for entry in os.get_exec_path():
+                folder = pathlib.Path(entry.strip('"'))
+                if folder.is_absolute() and (folder / executable).is_file():
+                    return [str(folder / executable), path]
+        return None
+    return [path] if ext in (".exe", ".com") else None
+
+
 def _memory_writer_path() -> Tuple[Optional[str], Optional[str]]:
     """(path, warning) for the trusted local mneMopi writer; None path with None warning means absent/disabled."""
     raw = os.environ.get(MEMORY_WRITER_ENV)
     if raw is not None:
         if raw == "off":
             return None, None
-        if not os.path.isabs(raw):
+        if not pathlib.Path(raw).is_absolute():
             return None, f"memory writer skipped: {MEMORY_WRITER_ENV} must be an absolute path"
-        path = raw
+        candidates = [raw]
     else:
-        path = os.path.expanduser(MEMORY_WRITER_DEFAULT)
-    try:
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path, None
-    except (OSError, ValueError):
-        pass
+        base = os.path.normpath(os.path.expanduser(MEMORY_WRITER_DEFAULT))
+        candidates = [base + ext for ext in (".exe", ".ts", ".js", ".py")] if WINDOWS else [base]
+    for path in candidates:
+        try:
+            if os.path.isfile(path) and os.access(path, os.X_OK) and _memory_writer_argv(path):
+                return path, None
+        except (OSError, ValueError):
+            continue
     if raw is not None:
         return None, "memory writer skipped: not an executable file"
     return None, None
@@ -607,7 +1172,7 @@ def _memory_capture(
         }
         data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         proc = subprocess.run(
-            [writer],
+            _memory_writer_argv(writer),
             input=data,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -636,6 +1201,8 @@ def die(msg: str, code: int = 2) -> None:
 def validate_token(name: str, value: Any) -> str:
     if not isinstance(value, str) or not TOKEN_RE.fullmatch(value):
         raise ValueError(f"{name} must match {TOKEN_RE.pattern}, got {value!r}")
+    if WINDOWS and name in ("project", "dot") and fs.reserved_name(value):
+        raise ValueError(f"{name} is not a valid Windows directory name")
     return value
 
 
@@ -702,7 +1269,11 @@ def resolve_state_dir(raw: Optional[str] = None) -> str:
     if raw is None:
         raw = os.environ.get("SUBDOTS_STATE_DIR") or "~/.subdots"
     expanded = os.path.abspath(os.path.expanduser(raw))
-    if os.path.islink(expanded):
+    if WINDOWS:
+        fs.validate_path(expanded)
+        # Include the leaf so runtime.json always identifies an existing directory by its stored spelling.
+        return os.path.realpath(expanded)
+    if _is_link(expanded):
         raise OSError(f"{expanded} must not be a symlink")
     parent = os.path.dirname(expanded)
     name = os.path.basename(expanded)
@@ -715,14 +1286,14 @@ def default_state_dir() -> str:
 
 
 def ensure_private_dir(path: str) -> str:
-    expanded = os.path.abspath(os.path.expanduser(path))
-    if os.path.islink(expanded):
-        raise OSError(f"{expanded} must not be a symlink")
-    canon = resolve_state_dir(expanded)
+    if WINDOWS:
+        fs.private_dir(os.path.abspath(os.path.expanduser(path)))
+        return resolve_state_dir(path)
+    canon = resolve_state_dir(path)
     os.makedirs(canon, mode=0o700, exist_ok=True)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    o_dir = getattr(os, "O_DIRECTORY", 0)
-    fd = os.open(canon, os.O_RDONLY | o_dir | nofollow | os.O_NONBLOCK)
+    o_dir = getattr(fs, "O_DIRECTORY", 0)
+    fd = fs.open(canon, os.O_RDONLY | o_dir | nofollow | fs.O_NONBLOCK)
     try:
         st = os.fstat(fd)
         if not stat.S_ISDIR(st.st_mode):
@@ -766,9 +1337,9 @@ def write_private_atomic(
                 parent = os.path.realpath(parent)
         os.makedirs(parent, mode=0o700, exist_ok=True)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_dir = getattr(fs, "O_DIRECTORY", 0)
     o_nb = getattr(os, "O_NONBLOCK", 0)
-    dir_fd = os.open(parent, os.O_RDONLY | o_dir | nofollow | o_nb)
+    dir_fd = fs.open(parent, os.O_RDONLY | o_dir | nofollow | o_nb)
     try:
         st_p = os.fstat(dir_fd)
         if not stat.S_ISDIR(st_p.st_mode):
@@ -782,7 +1353,7 @@ def write_private_atomic(
             ):
                 raise OSError(f"{parent} owner mismatch")
         try:
-            st_cur = os.lstat(base_name, dir_fd=dir_fd)
+            st_cur = fs.lstat(base_name, dir_fd=dir_fd)
             if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISREG(st_cur.st_mode) or st_cur.st_nlink != 1:
                 raise OSError(f"{abs_path} must be a regular unlinked file")
             if hasattr(os, "geteuid") and st_cur.st_uid != os.geteuid():
@@ -791,10 +1362,10 @@ def write_private_atomic(
             pass
         tmp_name = f"{base_name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | o_nb
-        fd = os.open(tmp_name, flags, mode, dir_fd=dir_fd)
+        fd = fs.open(tmp_name, flags, mode, dir_fd=dir_fd)
         opened = False
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 opened = True
                 if hasattr(os, "fchmod"):
                     os.fchmod(fh.fileno(), mode)
@@ -804,20 +1375,20 @@ def write_private_atomic(
             if not hasattr(os, "fchmod"):
                 os.chmod(os.path.join(parent, tmp_name), mode)
             try:
-                st_cur = os.lstat(base_name, dir_fd=dir_fd)
+                st_cur = fs.lstat(base_name, dir_fd=dir_fd)
                 if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISREG(st_cur.st_mode) or st_cur.st_nlink != 1:
                     raise OSError(f"{abs_path} must be a regular unlinked file")
                 if hasattr(os, "geteuid") and st_cur.st_uid != os.geteuid():
                     raise OSError(f"{abs_path} owner mismatch")
             except FileNotFoundError:
                 pass
-            os.replace(tmp_name, base_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            fs.replace(tmp_name, base_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
             if not opened:
                 with contextlib.suppress(OSError):
                     os.close(fd)
             with contextlib.suppress(OSError):
-                os.unlink(tmp_name, dir_fd=dir_fd)
+                fs.unlink(tmp_name, dir_fd=dir_fd)
             raise
     finally:
         with contextlib.suppress(OSError):
@@ -832,7 +1403,7 @@ def read_regular_text(path: str, max_bytes: int = MAX_HTTP_BODY_BYTES) -> Option
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise OSError(f"{path} is not a regular file")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, os.O_RDONLY | nofollow | os.O_NONBLOCK)
+    fd = fs.open(path, os.O_RDONLY | nofollow | fs.O_NONBLOCK)
     opened = False
     try:
         fst = os.fstat(fd)
@@ -868,8 +1439,8 @@ def open_ops_dir_nofollow(base_dir: str, rel_parts: Sequence[str], *, create: bo
         with contextlib.suppress(OSError):
             os.chmod(base_dir, 0o755)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    o_dir = getattr(os, "O_DIRECTORY", 0)
-    cur_fd = os.open(base_dir, os.O_RDONLY | o_dir | nofollow | os.O_NONBLOCK)
+    o_dir = getattr(fs, "O_DIRECTORY", 0)
+    cur_fd = fs.open(base_dir, os.O_RDONLY | o_dir | nofollow | fs.O_NONBLOCK)
     try:
         for part in rel_parts:
             if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
@@ -877,11 +1448,11 @@ def open_ops_dir_nofollow(base_dir: str, rel_parts: Sequence[str], *, create: bo
             created = False
             if create:
                 try:
-                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                    fs.mkdir(part, 0o755, dir_fd=cur_fd)
                     created = True
                 except FileExistsError:
                     pass
-            next_fd = os.open(part, os.O_RDONLY | o_dir | nofollow | os.O_NONBLOCK, dir_fd=cur_fd)
+            next_fd = fs.open(part, os.O_RDONLY | o_dir | nofollow | fs.O_NONBLOCK, dir_fd=cur_fd)
             os.close(cur_fd)
             cur_fd = next_fd
             if created and hasattr(os, "fchmod"):
@@ -905,6 +1476,13 @@ def _flock_nb_with_retry(fh: Any, timeout_s: float = 0.05) -> None:
             time.sleep(0.005)
 
 
+def _check_mirror_spelling(path: str) -> None:
+    """The mirror shares its folders with dots.py and possibly other hubs."""
+    parent, name = os.path.split(path)
+    if name not in os.listdir(parent):
+        raise OSError(f"mirror entry does not match its stored spelling: {path}")
+
+
 def append_regular_jsonl(path: str, obj: Dict[str, Any], base_dir: Optional[str] = None) -> None:
     abs_path = os.path.abspath(path)
     filename = os.path.basename(abs_path)
@@ -922,22 +1500,24 @@ def append_regular_jsonl(path: str, obj: Dict[str, Any], base_dir: Optional[str]
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
     with dir_ctx as dir_fd:
+        _check_mirror_spelling(parent)
         try:
-            st = os.lstat(filename, dir_fd=dir_fd)
+            st = fs.lstat(filename, dir_fd=dir_fd)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 raise OSError(f"{abs_path} is not a regular file")
             if st.st_nlink > 1:
                 raise OSError(f"{abs_path} must not have hardlinks (nlink={st.st_nlink})")
         except FileNotFoundError:
             pass
-        fd = os.open(
+        fd = fs.open(
             filename,
-            os.O_WRONLY | os.O_APPEND | os.O_CREAT | nofollow | os.O_NONBLOCK,
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | nofollow | fs.O_NONBLOCK,
             0o644,
             dir_fd=dir_fd,
         )
         opened = False
         try:
+            _check_mirror_spelling(abs_path)
             fst = os.fstat(fd)
             if not stat.S_ISREG(fst.st_mode):
                 raise OSError(f"{abs_path} is not a regular file")
@@ -961,38 +1541,50 @@ def append_regular_jsonl(path: str, obj: Dict[str, Any], base_dir: Optional[str]
             raise
 
 
-def write_ops_atomic(path: str, data: str, base_dir: Optional[str] = None) -> None:
-    abs_path = os.path.abspath(path)
-    filename = os.path.basename(abs_path)
-    parent = os.path.dirname(abs_path)
-    if base_dir is not None:
-        abs_base = os.path.abspath(base_dir)
-        rel_dir = os.path.relpath(parent, abs_base)
-        if rel_dir.startswith(".."):
-            raise OSError(f"{abs_path} escapes base_dir {abs_base}")
-        rel_parts = [] if rel_dir == "." else rel_dir.split(os.sep)
-        dir_ctx = open_ops_dir_nofollow(abs_base, rel_parts)
-    else:
-        dir_ctx = open_ops_dir_nofollow(parent, [])
+@contextlib.contextmanager
+def _mirror_tick_lock(base_dir: str, dot: str):
+    """Match dots.py's dot_lock while retaining the mirror's bounded wait."""
+    # An existing memory directory can be the only record of the dot's spelling.
+    with contextlib.suppress(FileNotFoundError):
+        with open_ops_dir_nofollow(base_dir, ("memory", dot), create=False):
+            _check_mirror_spelling(os.path.join(base_dir, "memory", dot))
+    with open_ops_dir_nofollow(base_dir, ("live", dot)) as live_fd:
+        _check_mirror_spelling(os.path.join(base_dir, "live", dot))
+        fd = fs.open(".tick.lock", os.O_CREAT | os.O_RDWR, 0o600, dir_fd=live_fd) if WINDOWS else live_fd
+        try:
+            _flock_nb_with_retry(fd)
+            yield
+        finally:
+            if WINDOWS:
+                os.close(fd)
 
+
+@contextlib.contextmanager
+def _stage_ops_memory(base_dir: str, dot: str, agent_id: str, data: str):
+    """Check and stage memory before appending a live line, then publish it on success."""
+    parent = os.path.join(base_dir, "memory", dot)
+    filename = f"{agent_id}.json"
+    abs_path = os.path.join(parent, filename)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     tmp_name = f".{filename}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
-    with dir_ctx as dir_fd:
+    with open_ops_dir_nofollow(base_dir, ("memory", dot)) as dir_fd:
+        _check_mirror_spelling(parent)
         try:
-            st = os.lstat(filename, dir_fd=dir_fd)
+            st = fs.lstat(filename, dir_fd=dir_fd)
+            _check_mirror_spelling(abs_path)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 raise OSError(f"{abs_path} is not a regular file")
         except FileNotFoundError:
             pass
-        fd = os.open(
+        fd = fs.open(
             tmp_name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | os.O_NONBLOCK,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | fs.O_NONBLOCK,
             0o644,
             dir_fd=dir_fd,
         )
         opened = False
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 opened = True
                 if hasattr(os, "fchmod"):
                     with contextlib.suppress(OSError):
@@ -1000,19 +1592,21 @@ def write_ops_atomic(path: str, data: str, base_dir: Optional[str] = None) -> No
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
+            yield
             try:
-                st = os.lstat(filename, dir_fd=dir_fd)
+                st = fs.lstat(filename, dir_fd=dir_fd)
+                _check_mirror_spelling(abs_path)
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                     raise OSError(f"{abs_path} is not a regular file")
             except FileNotFoundError:
                 pass
-            os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            fs.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
             if not opened:
                 with contextlib.suppress(OSError):
                     os.close(fd)
             with contextlib.suppress(OSError):
-                os.unlink(tmp_name, dir_fd=dir_fd)
+                fs.unlink(tmp_name, dir_fd=dir_fd)
             raise
 
 
@@ -1041,17 +1635,17 @@ def runtime_path_for(state_dir: str) -> str:
 def read_runtime(state_dir: str) -> Dict[str, Any]:
     canon_dir = resolve_state_dir(state_dir)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    o_dir = getattr(os, "O_DIRECTORY", 0)
-    dir_fd = os.open(canon_dir, os.O_RDONLY | o_dir | nofollow | os.O_NONBLOCK)
+    o_dir = getattr(fs, "O_DIRECTORY", 0)
+    dir_fd = fs.open(canon_dir, os.O_RDONLY | o_dir | nofollow | fs.O_NONBLOCK)
     try:
         dst = os.fstat(dir_fd)
         if not stat.S_ISDIR(dst.st_mode):
             raise OSError(f"{canon_dir} is not a directory")
         if hasattr(os, "geteuid") and dst.st_uid != os.geteuid():
             raise OSError(f"{canon_dir} owner mismatch")
-        if (dst.st_mode & 0o077) != 0:
+        if (not fs.is_private(canon_dir) if WINDOWS else (dst.st_mode & 0o077) != 0):
             raise OSError(f"{canon_dir} permissions too open")
-        fd = os.open("runtime.json", os.O_RDONLY | nofollow | os.O_NONBLOCK, dir_fd=dir_fd)
+        fd = fs.open("runtime.json", os.O_RDONLY | nofollow | fs.O_NONBLOCK, dir_fd=dir_fd)
     finally:
         with contextlib.suppress(OSError):
             os.close(dir_fd)
@@ -1063,7 +1657,7 @@ def read_runtime(state_dir: str) -> Dict[str, Any]:
             raise OSError(f"{path} is not a regular file")
         if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
             raise OSError(f"{path} owner mismatch")
-        if (st.st_mode & 0o077) != 0:
+        if (not fs.is_private(path) if WINDOWS else (st.st_mode & 0o077) != 0):
             raise OSError(f"{path} permissions too open")
         with os.fdopen(fd, "rb") as fh:
             opened = True
@@ -1084,6 +1678,14 @@ def read_runtime(state_dir: str) -> Dict[str, Any]:
     pid = doc.get("pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         raise ValueError("invalid pid in runtime.json")
+    if WINDOWS:
+        port = doc.get("control_port")
+        if (type(port) is not int or not 0 < port <= 65535
+                or type(doc.get("process_birth")) is not int
+                or not re.fullmatch(r"[0-9a-f]{64}", str(doc.get("control_key", "")))
+                or doc.get("state_dir") != canon_dir):
+            raise ValueError("invalid Windows hub endpoint in runtime.json")
+        return doc
     sock = doc.get("socket_path")
     if isinstance(sock, str) and sock:
         try:
@@ -1119,7 +1721,7 @@ def pid_alive(pid: int) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     try:
-        os.kill(pid, 0)
+        fs.probe_pid(pid) if WINDOWS else os.kill(pid, 0)
         return True
     except ProcessLookupError:
         return False
@@ -1313,6 +1915,8 @@ def validate_workspace_root(raw: Any) -> str:
     root = validate_one_line("workspace_root", raw, limit=1024)
     expanded = os.path.abspath(os.path.expanduser(root))
     try:
+        if WINDOWS:
+            fs.validate_path(expanded)
         st = os.lstat(expanded)
     except FileNotFoundError as exc:
         raise ValueError(f"workspace_root does not exist: {expanded}") from exc
@@ -1338,6 +1942,8 @@ def normalize_workspace_rel_path(rel_path: str, *, forbid_git_dir: bool = False)
     parts = cleaned.split("/")
     if any(p in ("", ".", "..") for p in parts):
         raise HubError("SCOPE_VIOLATION", f"path traversal is forbidden: {raw!r}", status=403)
+    if WINDOWS and any(fs.reserved_name(p) for p in parts):
+        raise HubError("SCOPE_VIOLATION", "unsafe Windows path", status=403)
     if forbid_git_dir and any(p.lower() == ".git" for p in parts):
         raise HubError("SCOPE_VIOLATION", ".git directory access is forbidden", status=403)
     return "/".join(parts), parts
@@ -1368,7 +1974,7 @@ def resolve_workspace_path(
             continue
         except OSError as exc:
             raise HubError("SCOPE_VIOLATION", f"cannot inspect workspace path {cleaned}: {exc}", status=403) from exc
-        if stat.S_ISLNK(st.st_mode):
+        if stat.S_ISLNK(st.st_mode) or (WINDOWS and st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise HubError("SCOPE_VIOLATION", f"symlinks are forbidden inside workspace path: {cleaned}", status=403)
         if not is_last and not stat.S_ISDIR(st.st_mode):
             raise HubError("INVALID_INPUT", f"non-directory component in path: {cleaned}", status=400)
@@ -1402,8 +2008,19 @@ def check_path_policy(rel_posix: str, contract: Optional[Dict[str, Any]], *, wri
 def _extract_abs_workspace_rel(ws_real: str, abs_path: str) -> Optional[str]:
     """Map an absolute path (without '..') to relative POSIX path inside ws_real, or None if outside."""
     norm = os.path.normpath(re.sub(r"/+", "/", abs_path))
+    if WINDOWS:
+        try:
+            fs.validate_path(norm)
+        except (OSError, ValueError):
+            return None
+        # GetTempPath may return short names even when the workspace stores long names.
+        norm = os.path.realpath(norm)
+        if os.path.splitdrive(ws_real)[0].lower() != os.path.splitdrive(norm)[0].lower():
+            return None
     if os.path.commonpath([ws_real, norm]) == ws_real:
         return "." if norm == ws_real else os.path.relpath(norm, ws_real).replace(os.sep, "/")
+    if WINDOWS:
+        return None
     parts = [p for p in norm.split("/") if p]
     cur = "/"
     for idx, part in enumerate(parts):
@@ -1484,6 +2101,8 @@ def _check_read_only_cmd_args(
     if not tokens:
         return "COMMAND_NOT_ALLOWED", "empty command disallowed under read-only contract"
     cmd_base = os.path.basename(tokens[0]).lower()
+    if WINDOWS:
+        cmd_base = os.path.splitext(cmd_base)[0]
     if cmd_base in _READONLY_BLOCKED_SHELLS or cmd_base.startswith(("awk", "gawk", "mawk", "nawk")):
         return "COMMAND_NOT_ALLOWED", f"read-only contract disallows shell/awk executable {tokens[0]!r}"
     pref_lowers = {p.lower() for p in pref_tokens}
@@ -1559,7 +2178,7 @@ def _snapshot_workspace_files(ws_root: str, max_entries: int = 8192) -> Optional
                 if d == ".git":
                     continue
                 d_full = os.path.join(dirpath, d)
-                if os.path.islink(d_full):
+                if _is_link(d_full):
                     try:
                         st_d = os.lstat(d_full)
                         rel_d = d if rel_dir == "." else os.path.join(rel_dir, d).replace(os.sep, "/")
@@ -1611,6 +2230,8 @@ def check_cmd_policy(
         except ValueError as exc:
             return "CWD_OUTSIDE_WORKSPACE", str(exc)
         raw_cwd = cwd or ws_real
+        if WINDOWS and isinstance(raw_cwd, str):
+            raw_cwd = raw_cwd.replace("\\", "/")
         if not isinstance(raw_cwd, str) or "\x00" in raw_cwd or "\\" in raw_cwd:
             return "CWD_OUTSIDE_WORKSPACE", "invalid cwd"
         if any(seg == ".." for seg in raw_cwd.split("/")):
@@ -1628,7 +2249,7 @@ def check_cmd_policy(
                     pass
             except (OSError, ValueError):
                 return "CWD_OUTSIDE_WORKSPACE", f"cwd path contains unsafe component or symlink: {raw_cwd!r}"
-        if os.path.islink(cand) or not os.path.isdir(cand):
+        if _is_link(cand) or not os.path.isdir(cand):
             return "CWD_OUTSIDE_WORKSPACE", f"cwd must be a real directory inside workspace: {raw_cwd!r}"
         cwd_real = os.path.realpath(cand)
         if os.path.commonpath([ws_real, cwd_real]) != ws_real:
@@ -1659,8 +2280,8 @@ def check_cmd_policy(
             return "COMMAND_NOT_ALLOWED", f"command {cmd_norm!r} does not match allowed_cmd_prefixes"
         if read_only:
             try:
-                tokens = list(argv) if argv is not None else shlex.split(cmd_str)
-                pref_tokens = shlex.split(matched_pref)
+                tokens = list(argv) if argv is not None else (fs.split_command(cmd_str) if WINDOWS else shlex.split(cmd_str))
+                pref_tokens = fs.split_command(matched_pref) if WINDOWS else shlex.split(matched_pref)
             except ValueError:
                 return "COMMAND_NOT_ALLOWED", "malformed command quoting under read-only contract"
             if len(tokens) < len(pref_tokens) or [normalize_text_sig(t) for t in tokens[: len(pref_tokens)]] != [normalize_text_sig(p) for p in pref_tokens]:
@@ -1685,13 +2306,13 @@ def _read_workspace_file_nofollow(ws_real: str, rel_posix: str, max_bytes: int =
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
         with open_ops_dir_nofollow(ws_real, rel_dirs, create=False) as dir_fd:
-            st = os.lstat(fname, dir_fd=dir_fd)
+            st = fs.lstat(fname, dir_fd=dir_fd)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 raise HubError("SCOPE_VIOLATION", f"{rel_posix} must be a regular file", status=403)
             if st.st_nlink > 1:
                 raise HubError("SCOPE_VIOLATION", f"{rel_posix} must not have hardlinks", status=403)
             file_mode = stat.S_IMODE(st.st_mode)
-            fd = os.open(fname, os.O_RDONLY | nofollow | os.O_NONBLOCK, dir_fd=dir_fd)
+            fd = fs.open(fname, os.O_RDONLY | nofollow | fs.O_NONBLOCK, dir_fd=dir_fd)
             opened = False
             try:
                 fst = os.fstat(fd)
@@ -1723,6 +2344,8 @@ _SAFE_CHILD_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL
 
 def _safe_tool_exec_env() -> Dict[str, str]:
     env = {k: os.environ[k] for k in _SAFE_CHILD_ENV_KEYS if k in os.environ and os.environ[k]}
+    if WINDOWS:
+        env.update({k: os.environ[k] for k in ("SystemRoot", "USERPROFILE", "PATHEXT") if k in os.environ})
     if "PATH" not in env:
         env["PATH"] = os.defpath
     return env
@@ -1740,7 +2363,7 @@ def inspect_git_workspace(workspace_root: str, base_head: str = "") -> Dict[str,
             ["git", "-C", ws_real, "rev-parse", "--is-inside-work-tree", "--show-toplevel", "--show-prefix"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=5.0,
         )
         lines = (probe.stdout or "").splitlines()
@@ -1765,7 +2388,7 @@ def inspect_git_workspace(workspace_root: str, base_head: str = "") -> Dict[str,
             ["git", "-C", ws_real, "rev-parse", "--verify", "HEAD"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=5.0,
         )
         head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
@@ -1808,7 +2431,7 @@ def inspect_git_workspace(workspace_root: str, base_head: str = "") -> Dict[str,
                 ["git", "-C", ws_real, "rev-parse", "--verify", f"{base_clean}^{{commit}}"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=5.0,
             )
             if ver_proc.returncode == 0:
@@ -1826,7 +2449,7 @@ def inspect_git_workspace(workspace_root: str, base_head: str = "") -> Dict[str,
                 ["git", "-C", ws_real, "show", "-s", "--format=%ct", "HEAD"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=5.0,
             )
             if cts_proc.returncode == 0 and cts_proc.stdout.strip().isdigit():
@@ -1835,7 +2458,7 @@ def inspect_git_workspace(workspace_root: str, base_head: str = "") -> Dict[str,
                 ["git", "-C", ws_real, "rev-parse", "--git-path", "logs/HEAD"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=5.0,
             )
             if hlog.returncode == 0 and hlog.stdout.strip():
@@ -1848,7 +2471,7 @@ def inspect_git_workspace(workspace_root: str, base_head: str = "") -> Dict[str,
             ["git", "-C", ws_real, "diff", "--stat"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=5.0,
         )
         diff_stat = diff_proc.stdout.strip() if diff_proc.returncode == 0 else ""
@@ -1923,7 +2546,7 @@ class OpsMirror:
         try:
             with open_ops_dir_nofollow(self.ops_base, []) as dir_fd:
                 nofollow = getattr(os, "O_NOFOLLOW", 0)
-                fd = os.open("dots.json", os.O_RDONLY | nofollow | os.O_NONBLOCK, dir_fd=dir_fd)
+                fd = fs.open("dots.json", os.O_RDONLY | nofollow | fs.O_NONBLOCK, dir_fd=dir_fd)
                 opened = False
                 try:
                     fst = os.fstat(fd)
@@ -1974,7 +2597,7 @@ class OpsMirror:
             return None
         try:
             project = validate_token("project", msg.get("project") or "default")
-            if project in _RESERVED_OPS_NAMES:
+            if (project.lower() if WINDOWS else project) in _RESERVED_OPS_NAMES:
                 return f"mirror_mail skipped: reserved project name {project!r}"
             agent = validate_token("agent_id", msg["agent_id"])
             if dot:
@@ -2025,7 +2648,6 @@ class OpsMirror:
         except ValueError as exc:
             return f"mirror_step skipped: {exc}"
         live_path = os.path.join(self.ops_base, "live", dot, f"{agent_id}.jsonl")
-        mem_path = os.path.join(self.ops_base, "memory", dot, f"{agent_id}.json")
         ts_iso = step_data["t"]
         live_line = {
             "t": ts_iso,
@@ -2060,8 +2682,9 @@ class OpsMirror:
             "blockers": redacted_blockers,
         }
         try:
-            append_regular_jsonl(live_path, live_line, base_dir=self.ops_base)
-            write_ops_atomic(mem_path, json.dumps(mem_doc, ensure_ascii=False, indent=1) + "\n", base_dir=self.ops_base)
+            data = json.dumps(mem_doc, ensure_ascii=False, indent=1) + "\n"
+            with _mirror_tick_lock(self.ops_base, dot), _stage_ops_memory(self.ops_base, dot, agent_id, data):
+                append_regular_jsonl(live_path, live_line, base_dir=self.ops_base)
             return None
         except OSError as exc:
             return f"mirror_step: {self._scrub(str(exc))}"
@@ -2294,6 +2917,10 @@ def _verify_sqlite_file_safe(path: str) -> None:
         raise OSError(f"{path} must be a regular file")
     if st.st_nlink > 1:
         raise OSError(f"{path} must not have hardlinks")
+    if WINDOWS:
+        fs.validate_path(path)
+        if not fs.is_private(path):
+            raise PermissionError(f"private SQLite DACL required: {path}")
     if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
         raise OSError(f"{path} owner mismatch")
 
@@ -2331,11 +2958,18 @@ class Ledger:
                 "WHERE agent_token IS NOT NULL"
             )
             self._conn.commit()
-        self.ensure_private_files()
+        try:
+            self.ensure_private_files()
+        except BaseException:
+            self._conn.close()
+            raise
 
     def ensure_private_files(self) -> None:
         for suffix in ("", "-wal", "-shm"):
             p = self.db_path + suffix
+            if WINDOWS:
+                _verify_sqlite_file_safe(p)
+                continue
             try:
                 st = os.lstat(p)
             except FileNotFoundError:
@@ -2695,7 +3329,7 @@ def _dispatch_items(params: Dict[str, Any]) -> Tuple[str, str, List[Dict[str, An
         raise HubError("INVALID_INPUT", "dispatch accepts only batch_id, project and items")
     batch_id = validate_token("batch_id", params.get("batch_id"))
     project = validate_token("project", params.get("project"))
-    if project in _RESERVED_OPS_NAMES:
+    if (project.lower() if WINDOWS else project) in _RESERVED_OPS_NAMES:
         raise HubError("INVALID_INPUT", f"project {project!r} is reserved for dotomation ops dirs")
     items = params.get("items")
     if not isinstance(items, list) or not 1 <= len(items) <= MAX_BATCH_ITEMS:
@@ -2727,6 +3361,26 @@ def _dispatch_items(params: Dict[str, Any]) -> Tuple[str, str, List[Dict[str, An
         work.append({"refs": [], "read_only": False, "require_readback": False,
                      **item, "task": task, "kind": kind, "project": project})
     return batch_id, project, work
+
+
+def _start_output_reader(proc, read):
+    def drain():
+        with proc.stdout:
+            read()
+
+    thread = threading.Thread(target=drain, daemon=True)
+    try:
+        thread.start()
+    except BaseException:
+        proc.stdout.close()
+        with contextlib.suppress(OSError):
+            if WINDOWS:
+                proc.close_tree()
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=2.0)
+        raise
+    return thread
 
 
 class HubCore:
@@ -2807,7 +3461,7 @@ class HubCore:
             procs = list(self._usage_procs.values())
         for proc in procs:
             with contextlib.suppress(ProcessLookupError, OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
+                proc.kill_tree() if WINDOWS else os.killpg(proc.pid, signal.SIGKILL)
         with self._action_lock:
             threads = list(self._action_pool)
         for th in threads:
@@ -2838,6 +3492,13 @@ class HubCore:
             if s.lower() in _SPLIT_SECRET_FLAGS:
                 mask_next = True
         return out
+
+    def _start_action(self, action: Callable[[], None]) -> None:
+        th = threading.Thread(target=action, daemon=True)
+        with self._action_lock:
+            self._action_pool = [t for t in self._action_pool if t.is_alive()]
+            th.start()
+            self._action_pool.append(th)
 
     def _spawn_cmd_hook(self, argv: List[str], values: Dict[str, Any], event_type: str, agent_id: str) -> None:
         if self.wake_hub.stop_event.is_set():
@@ -2872,7 +3533,7 @@ class HubCore:
             try:
                 proc: Optional[subprocess.Popen] = None
                 try:
-                    proc = subprocess.Popen(
+                    proc = (fs.GroupProcess if WINDOWS else subprocess.Popen)(
                         rendered,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
@@ -2884,7 +3545,7 @@ class HubCore:
                     rc = "timeout"
                     if proc is not None and proc.poll() is None:
                         with contextlib.suppress(ProcessLookupError, OSError):
-                            os.killpg(proc.pid, signal.SIGKILL)
+                            proc.kill_tree() if WINDOWS else os.killpg(proc.pid, signal.SIGKILL)
                         with contextlib.suppress(subprocess.SubprocessError):
                             proc.wait(timeout=2.0)
                 except OSError as exc:
@@ -2916,11 +3577,11 @@ class HubCore:
             finally:
                 self._action_sem.release()
 
-        th = threading.Thread(target=_runner, daemon=True)
-        with self._action_lock:
-            self._action_pool = [t for t in self._action_pool if t.is_alive()]
-            self._action_pool.append(th)
-        th.start()
+        try:
+            self._start_action(_runner)
+        except RuntimeError:
+            self._action_sem.release()
+            raise
 
     def _priority_for_kind(self, kind: str, interrupt: bool) -> int:
         if interrupt or kind in INTERRUPT_KINDS:
@@ -3129,10 +3790,12 @@ class HubCore:
         as written on the hub's host."""
         agent, project, mid = msg["agent_id"], msg["project"], msg["id"]
         dot_arg = f" --dot {dot}" if dot else ""
-        cli = f"python3 {shlex.quote(os.path.abspath(__file__))}"
+        quote = fs.powershell_quote if WINDOWS else shlex.quote
+        python = f"& {quote(sys.executable)} -B" if WINDOWS else "python3"
+        cli = f"{python} {quote(os.path.abspath(__file__))}"
         # A summoned subagent does not inherit this hub's environment: name the state dir unless it is the default.
         plain_default = os.path.abspath(os.path.expanduser("~/.subdots"))
-        state_arg = "" if self.state_dir == plain_default else f" --state-dir {shlex.quote(self.state_dir)}"
+        state_arg = "" if self.state_dir == plain_default else f" --state-dir {quote(self.state_dir)}"
         held = "No hub session ever registered" if session == "none" else "The hub session of"
         lines = [
             f"[SUBDOTS ASSIGN] {mid} kind={msg['kind']} task={msg['task']} agent={agent} dot={dot or '-'} "
@@ -3191,7 +3854,7 @@ class HubCore:
             f"output shows {mid} and the task; CLAIM_TAKEN means another session took it or it was answered: stop, it "
             "is not yours)",
             f"2. Do the task in {mid}.",
-            f"3. `{cli} agent reply {agent} result {shlex.quote(msg['task'])} --re {mid} --ack {mid}{rb_arg}{sha_arg} "
+            f"3. `{cli} agent reply {agent} result {quote(msg['task'])} --re {mid} --ack {mid}{rb_arg}{sha_arg} "
             f"--no-wait{state_arg} --text \"<the result>\"`",
             "Only hard stops need a person: push outside the approved rev branch, merge to main, release, deploy, "
             "destructive deletion, spending.",
@@ -3292,6 +3955,8 @@ class HubCore:
             return
         # A dots.py from before 1.7.1 asks for a newer release after its commands unless this says no.
         env = dict(os.environ, DOTS_AUTO_UPDATE="0")
+        if WINDOWS:
+            env["PYTHONIOENCODING"] = "utf-8"
         if self.mirror.ops_base:
             env["DOTS_OPS_BASE"] = self.mirror.ops_base
 
@@ -3300,7 +3965,7 @@ class HubCore:
             out = ""
             try:
                 try:
-                    proc = subprocess.Popen(rendered, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    proc = (fs.GroupProcess if WINDOWS else subprocess.Popen)(rendered, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                             stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
                                             env=env, start_new_session=True)
                     with self._usage_lock:
@@ -3314,7 +3979,7 @@ class HubCore:
                     except subprocess.TimeoutExpired:
                         rc = "timeout"
                         with contextlib.suppress(ProcessLookupError, OSError):
-                            os.killpg(proc.pid, signal.SIGKILL)
+                            proc.kill_tree() if WINDOWS else os.killpg(proc.pid, signal.SIGKILL)
                         with contextlib.suppress(subprocess.SubprocessError, ValueError):
                             proc.communicate(timeout=2.0)
                     finally:
@@ -3350,11 +4015,12 @@ class HubCore:
                 with self._usage_lock:
                     self._usage_running.discard(dot)
 
-        th = threading.Thread(target=_runner, daemon=True)
-        with self._action_lock:
-            self._action_pool = [t for t in self._action_pool if t.is_alive()]
-            self._action_pool.append(th)
-        th.start()
+        try:
+            self._start_action(_runner)
+        except RuntimeError:
+            with self._usage_lock:
+                self._usage_running.discard(dot)
+            raise
 
     def _usage_line(self, dot: str, argv: Sequence[str], rc: Any, out: str) -> Tuple[str, str]:
         """(state, line): the first DOT_LIMIT/DOT_USAGE line usage_cmd printed for this dot, as limit, ok or
@@ -3365,8 +4031,10 @@ class HubCore:
                 return "limit", ln
             if ln.startswith(f"DOT_USAGE {dot} "):
                 return ("ok" if ln.startswith(f"DOT_USAGE {dot} ok") else "unreadable"), ln
+        safe = self._scrub_hook_argv(argv)
+        command = "& " + " ".join(map(_shell_quote, safe)) if WINDOWS else shlex.join(safe)
         return "unreadable", (f"DOT_USAGE {dot} unreadable: the usage check printed no DOT_USAGE line for {dot} "
-                              f"(exit {rc}); action: run `{shlex.join(self._scrub_hook_argv(argv))}` to see why")
+                              f"(exit {rc}); action: run `{command}` to see why")
 
     def _usage_known(self, dot: str, states: Sequence[str] = ("limit", "ok", "unreadable")) -> Optional[str]:
         """The line of the last usage check for `dot` within USAGE_SHOWN_S, when its state is in `states`."""
@@ -4326,11 +4994,22 @@ class HubCore:
                     {"id": mid, "prev_offer_count": off_cnt},
                 )
 
+    def _check_mirror_id(self, conn, agent_id):
+        if not WINDOWS or not self.mirror.ops_base:
+            return
+        if fs.reserved_name(agent_id):
+            raise ValueError("agent_id is not a valid Windows mirror filename")
+        for table in ("agents", "messages"):
+            other = conn.execute(f"SELECT 1 FROM {table} WHERE agent_id=? COLLATE NOCASE AND agent_id<>? LIMIT 1",
+                                 (agent_id, agent_id)).fetchone()
+            if other:
+                raise ValueError("agent_id differs only by case from another mirrored agent")
+
     def local_provision_agent(self, params: Dict[str, Any]) -> Dict[str, Any]:
         agent_id = validate_token("agent_id", params.get("agent_id"))
         dot = validate_token("dot", params.get("dot") or "DOT")
         project = validate_token("project", params.get("project") or "default")
-        if project in _RESERVED_OPS_NAMES:
+        if (project.lower() if WINDOWS else project) in _RESERVED_OPS_NAMES:
             raise ValueError(f"project {project!r} is reserved for dotomation ops dirs")
         role = validate_one_line("role", params.get("role") or "구현", 128)
         host = validate_one_line("host", params.get("host") or socket.gethostname(), 128)
@@ -4353,6 +5032,7 @@ class HubCore:
         self._remember_secret(agent_token)
 
         with self.ledger.tx() as conn:
+            self._check_mirror_id(conn, agent_id)
             prev = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
             # A claimed item still open makes its claimant this agent id's one session: a new epoch would cut it off
             # and drop its result. The owner's cancel releases the claim (see _held_claims_locked).
@@ -4489,7 +5169,7 @@ class HubCore:
         in_dot = validate_token("dot", raw_dot) if raw_dot else None
         raw_project = params.get("project")
         in_project = validate_token("project", raw_project) if raw_project else None
-        if in_project and in_project in _RESERVED_OPS_NAMES:
+        if in_project and (in_project.lower() if WINDOWS else in_project) in _RESERVED_OPS_NAMES:
             raise ValueError(f"project {in_project!r} is reserved for dotomation ops dirs")
         raw_role = params.get("role")
         in_role = validate_one_line("role", raw_role, 128) if raw_role else None
@@ -4519,6 +5199,7 @@ class HubCore:
         checkpoint: Optional[Dict[str, Any]] = None
 
         with self.ledger.tx() as conn:
+            self._check_mirror_id(conn, agent_id)
             prev = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
             contract = self._get_contract_locked(conn, agent_id)
             # A claimed item still open makes its claimant this agent id's one session until the item is answered or
@@ -6420,6 +7101,8 @@ class HubCore:
                     for p in paths_in:
                         try:
                             if ws:
+                                if WINDOWS:
+                                    p = p.replace("\\", "/")
                                 if os.path.isabs(p):
                                     if "\\" in p or "\x00" in p:
                                         raise HubError("SCOPE_VIOLATION", "invalid path characters", status=403)
@@ -6691,13 +7374,13 @@ class HubCore:
             with open_ops_dir_nofollow(ws_real, rel_dirs, create=allow_create_new) as dir_fd:
                 existing_text: Optional[str] = None
                 try:
-                    st = os.lstat(fname, dir_fd=dir_fd)
+                    st = fs.lstat(fname, dir_fd=dir_fd)
                     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                         raise HubError("SCOPE_VIOLATION", f"{rel_posix} must be a regular file", status=403)
                     if st.st_nlink > 1:
                         raise HubError("SCOPE_VIOLATION", f"{rel_posix} must not have hardlinks", status=403)
                     file_mode = stat.S_IMODE(st.st_mode) & 0o777
-                    fd = os.open(fname, os.O_RDONLY | nofollow | os.O_NONBLOCK, dir_fd=dir_fd)
+                    fd = fs.open(fname, os.O_RDONLY | nofollow | fs.O_NONBLOCK, dir_fd=dir_fd)
                     opened = False
                     try:
                         fst = os.fstat(fd)
@@ -6738,11 +7421,13 @@ class HubCore:
                     raise HubError("PAYLOAD_TOO_LARGE", "patched file exceeds max size", status=413)
 
                 tmp_name = f".{fname}.subdots.{os.getpid()}.{secrets.token_hex(6)}"
-                wfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | os.O_NONBLOCK, file_mode, dir_fd=dir_fd)
+                wfd = fs.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | fs.O_NONBLOCK, file_mode, dir_fd=dir_fd)
                 w_opened = False
                 try:
-                    with os.fdopen(wfd, "w", encoding="utf-8") as fh:
+                    with os.fdopen(wfd, "w", encoding="utf-8", newline="") as fh:
                         w_opened = True
+                        if WINDOWS and not created_new:
+                            fs.copy_acl(fs.at(fname, dir_fd), fs.at(tmp_name, dir_fd))
                         if hasattr(os, "fchmod"):
                             with contextlib.suppress(OSError):
                                 os.fchmod(fh.fileno(), file_mode)
@@ -6775,13 +7460,13 @@ class HubCore:
                         )
                         messages, failed = self._collect_piggyback_locked(conn, agent_id, fin_ts)
                         _, capsule_text = self._maybe_build_capsule_locked(conn, agent_row, contract, fin_ts, force=False)
-                        os.replace(tmp_name, fname, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                        fs.replace(tmp_name, fname, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 except BaseException:
                     if not w_opened:
                         with contextlib.suppress(OSError):
                             os.close(wfd)
                     with contextlib.suppress(OSError):
-                        os.unlink(tmp_name, dir_fd=dir_fd)
+                        fs.unlink(tmp_name, dir_fd=dir_fd)
                     raise
         except FileNotFoundError as exc:
             raise HubError("PATH_NOT_FOUND", f"target file not found: {rel_posix}", status=404) from exc
@@ -6889,6 +7574,7 @@ class HubCore:
 
         if not self._tool_exec_sem.acquire(blocking=False):
             raise HubError("TOO_MANY_EXECS", "tool_exec global concurrency limit reached", status=429)
+        proc = None
         agent_slot_acquired = False
         try:
             with self._tool_exec_lock:
@@ -6912,25 +7598,6 @@ class HubCore:
 
             ws_is_git = bool(ws_root and inspect_git_workspace(ws_root).get("is_git"))
             before_ws_snap = _snapshot_workspace_files(ws_root) if (ws_root and not ws_is_git) else None
-
-            try:
-                proc = subprocess.Popen(
-                    argv,
-                    cwd=cwd_abs,
-                    env=_safe_tool_exec_env(),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-            except OSError as exc:
-                fin_err_ts = utc_now_ts()
-                with self.ledger.tx() as conn:
-                    conn.execute(
-                        "UPDATE exec_runs SET status = 'failed', exit_code = 127, output_tail = ?, ended_at = ? WHERE exec_id = ?",
-                        (self._scrub_hook_text(str(exc))[-2000:], fin_err_ts, exec_id),
-                    )
-                raise HubError("EXEC_FAILED", f"failed to spawn command: {self._scrub_hook_text(str(exc))}", status=500) from exc
 
             out_buf = bytearray()
             truncated = False
@@ -6960,8 +7627,25 @@ class HubCore:
                         else:
                             truncated = True
 
-            drain_th = threading.Thread(target=_drain, daemon=True)
-            drain_th.start()
+            try:
+                proc = (fs.GroupProcess if WINDOWS else subprocess.Popen)(
+                    argv,
+                    cwd=cwd_abs,
+                    env=_safe_tool_exec_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                drain_th = _start_output_reader(proc, _drain)
+            except (OSError, RuntimeError) as exc:
+                fin_err_ts = utc_now_ts()
+                with self.ledger.tx() as conn:
+                    conn.execute(
+                        "UPDATE exec_runs SET status = 'failed', exit_code = 127, output_tail = ?, ended_at = ? WHERE exec_id = ?",
+                        (self._scrub_hook_text(str(exc))[-2000:], fin_err_ts, exec_id),
+                    )
+                raise HubError("EXEC_FAILED", f"failed to start supervised command: {self._scrub_hook_text(str(exc))}", status=500) from exc
 
             interrupted_by: Optional[str] = None
             timed_out = False
@@ -7011,6 +7695,8 @@ class HubCore:
 
             with contextlib.suppress(subprocess.SubprocessError):
                 proc.wait(timeout=2.0)
+            if WINDOWS:
+                proc.close_tree()
             drain_th.join(timeout=2.0)
             rc = proc.returncode
             ws_changed: List[str] = []
@@ -7159,6 +7845,8 @@ class HubCore:
                 out["steering_footer"] = footer
             return out
         finally:
+            if WINDOWS and proc is not None:
+                proc.close_tree()
             if agent_slot_acquired:
                 with self._tool_exec_lock:
                     self._tool_exec_agents.discard(agent_id)
@@ -7603,6 +8291,7 @@ class HubCore:
     ) -> Tuple[str, Callable[[], Dict[str, Any]]]:
         """Queue inside the caller's transaction. Wake, mirror and record only after commit."""
         agent_id = validate_token("agent_id", params.get("agent_id"))
+        self._check_mirror_id(conn, agent_id)
         kind = params.get("kind") or "task"
         if kind not in TO_AGENT_KINDS:
             raise ValueError(f"kind must be one of {TO_AGENT_KINDS}")
@@ -9160,9 +9849,16 @@ MAX_HTTP_HEADERS = 48
 HTTP_HEAD_TIMEOUT_S = 10.0
 
 
-class SubdotsHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+class _HubThreads(socketserver.ThreadingMixIn):
+    def server_bind(self):
+        if WINDOWS:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+class SubdotsHTTPServer(_HubThreads, socketserver.TCPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = not WINDOWS
 
     def __init__(self, server_address: Tuple[str, int], core: HubCore, token: str, stop_cb: Any) -> None:
         self.core = core
@@ -9170,6 +9866,8 @@ class SubdotsHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.stop_cb = stop_cb
         self._conn_sem = threading.BoundedSemaphore(64)
         super().__init__(server_address, SubdotsHTTPHandler)
+        # The hub binds a numeric loopback address. HTTPServer would wait for reverse DNS at each start.
+        self.server_name, self.server_port = self.server_address[:2]
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         return
@@ -9845,13 +10543,18 @@ class SubdotsHTTPHandler(http.server.BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 
-class ControlSocketServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+class ControlSocketServer(_HubThreads, socketserver.TCPServer if WINDOWS else socketserver.UnixStreamServer):
     daemon_threads = True
 
     def __init__(self, socket_path: str, core: HubCore, stop_cb: Any) -> None:
         self.core = core
         self.stop_cb = stop_cb
         self._conn_sem = threading.BoundedSemaphore(64)
+        if WINDOWS:
+            self.control_key = secrets.token_hex(32)
+            core._remember_secret(self.control_key)
+            super().__init__(("127.0.0.1", 0), ControlSocketHandler)
+            return
         try:
             st = os.lstat(socket_path)
         except FileNotFoundError:
@@ -9898,6 +10601,15 @@ class ControlSocketHandler(socketserver.StreamRequestHandler):
             return False
 
     def handle(self) -> None:
+        if WINDOWS:
+            key = bytes.fromhex(self.server.control_key)
+            challenge = secrets.token_bytes(32)
+            self.wfile.write(challenge)
+            reply = self.rfile.read(64)
+            expected = hmac.digest(key, b"client" + challenge + reply[:32], "sha256")
+            if not hmac.compare_digest(reply[32:], expected):
+                return
+            self.wfile.write(hmac.digest(key, b"server" + reply[:32] + challenge, "sha256"))
         hello_done = False
         while not self.server.core.wake_hub.stop_event.is_set():
             try:
@@ -10101,6 +10813,25 @@ class ControlSocketHandler(socketserver.StreamRequestHandler):
         raise HubError("UNKNOWN_METHOD", f"unknown method {method!r}", status=404)
 
 
+def _connect_control(sock, rt):
+    if not WINDOWS:
+        sock.connect(rt["socket_path"])
+        return
+    if not _pid_matches_subdots_hub(rt["pid"], rt["state_dir"]):
+        raise ConnectionRefusedError("hub exited")
+    sock.connect(("127.0.0.1", rt["control_port"]))
+    key = bytes.fromhex(rt["control_key"])
+    with sock.makefile("rb") as reader:
+        challenge = reader.read(32)
+        nonce = secrets.token_bytes(32)
+        if len(challenge) != 32:
+            raise OSError("missing control challenge")
+        sock.sendall(nonce + hmac.digest(key, b"client" + challenge + nonce, "sha256"))
+        expected = hmac.digest(key, b"server" + nonce + challenge, "sha256")
+        if not hmac.compare_digest(reader.read(32), expected):
+            raise OSError("control authentication failed")
+
+
 def control_rpc(
     state_dir: str,
     method: str,
@@ -10109,15 +10840,14 @@ def control_rpc(
     cancel_tracker: Optional[Tuple[threading.Lock, List[socket.socket]]] = None,
 ) -> Any:
     rt = read_runtime(state_dir)
-    sock_path = rt["socket_path"]
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+    with socket.socket(socket.AF_INET if WINDOWS else socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         if cancel_tracker is not None:
             lock, active = cancel_tracker
             with lock:
                 active.append(sock)
         try:
             sock.settimeout(timeout)
-            sock.connect(sock_path)
+            _connect_control(sock, rt)
             fh_w = sock.makefile("w", encoding="utf-8")
             fh_r = sock.makefile("r", encoding="utf-8")
             try:
@@ -10166,9 +10896,9 @@ def control_follow_events(
     state_dir: str, agent_id: Optional[str], after_seq: int, timeout_s: float, on_event: Any
 ) -> int:
     rt = read_runtime(state_dir)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+    with socket.socket(socket.AF_INET if WINDOWS else socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout_s + 5.0)
-        sock.connect(rt["socket_path"])
+        _connect_control(sock, rt)
         fh_w = sock.makefile("w", encoding="utf-8")
         fh_r = sock.makefile("r", encoding="utf-8")
         try:
@@ -10238,7 +10968,7 @@ def _acquire_hub_lock(state_dir: str) -> int:
     """Acquire non-blocking exclusive flock on <state_dir>/hub.lock."""
     lock_path = os.path.join(state_dir, "hub.lock")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | nofollow | os.O_NONBLOCK, 0o600)
+    fd = fs.open(lock_path, os.O_RDWR | os.O_CREAT | nofollow | fs.O_NONBLOCK, 0o600)
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
@@ -10278,7 +11008,7 @@ def _hub_lock_held(state_dir: str) -> bool:
     (it outlives the hub and the OS may reuse it for another process)."""
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(os.path.join(state_dir, "hub.lock"), os.O_RDONLY | nofollow | os.O_NONBLOCK)
+        fd = fs.open(os.path.join(state_dir, "hub.lock"), os.O_RDONLY | nofollow | fs.O_NONBLOCK)
     except OSError:
         return False
     try:
@@ -10299,19 +11029,19 @@ def _cleanup_stale_hub_files(state_dir: str, rt: Dict[str, Any]) -> None:
     lock_fd: Optional[int] = None
     try:
         if os.path.lexists(lock_path):
-            lock_fd = os.open(lock_path, os.O_RDWR | nofollow | os.O_NONBLOCK)
+            lock_fd = fs.open(lock_path, os.O_RDWR | nofollow | fs.O_NONBLOCK)
             fst = os.fstat(lock_fd)
             if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
                 return
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return
     except OSError:
-        pass
+        if lock_fd is not None:
+            os.close(lock_fd)
+        return
     try:
         rt_path = runtime_path_for(state_dir)
         with contextlib.suppress(OSError):
-            if os.path.lexists(rt_path) and not os.path.islink(rt_path):
+            if os.path.lexists(rt_path) and not _is_link(rt_path):
                 os.unlink(rt_path)
         sock = rt.get("socket_path")
         if isinstance(sock, str) and sock:
@@ -10415,7 +11145,13 @@ def _hub_start_flags(a: argparse.Namespace) -> List[str]:
 
 def _resolved_ops_base(a: argparse.Namespace) -> Optional[str]:
     ops_base = a.ops_base or (os.environ.get("DOTS_OPS_BASE") if a.mirror_ops else None)
-    return os.path.abspath(os.path.expanduser(ops_base)) if ops_base else None
+    if not ops_base:
+        return None
+    expanded = os.path.abspath(os.path.expanduser(ops_base))
+    if WINDOWS:
+        fs.validate_path(expanded)
+        return os.path.realpath(expanded)
+    return expanded
 
 
 def _ran_with(a: argparse.Namespace) -> argparse.Namespace:
@@ -10457,7 +11193,7 @@ def _read_hub_start_record(state_dir: str) -> Optional[Dict[str, Any]]:
         return None
     if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
         raise OSError(f"{path} owner mismatch")
-    if (st.st_mode & 0o077) != 0:
+    if (not fs.is_private(path) if WINDOWS else (st.st_mode & 0o077) != 0):
         raise OSError(f"{path} permissions too open")
     raw = read_regular_text(path, 65536)
     try:
@@ -10481,8 +11217,14 @@ def _write_hub_start_record(state_dir: str, flags: List[str], cwd: Optional[str]
 def _hub_start_command(state_dir: str, recorded: bool = False) -> str:
     """The `hub start` command line for this state dir. With `recorded`, it starts the hub as it last ran (every flag
     and the working directory from hub-start.json), so the line itself carries no hook commands or other settings."""
-    cmd = f"python3 {shlex.quote(os.path.abspath(__file__))} hub start --state-dir {shlex.quote(state_dir)}"
+    cmd = f"{_python_command(os.path.abspath(__file__))} hub start --state-dir {_shell_quote(state_dir)}"
     return f"{cmd} --recorded" if recorded else cmd
+
+
+def _restart_command(state_dir: str, recorded: bool) -> str:
+    stop = f"{_python_command(os.path.abspath(__file__))} hub stop --state-dir {_shell_quote(state_dir)}"
+    start = _hub_start_command(state_dir, recorded=recorded)
+    return _on_success(stop, start if recorded else start + " <your flags>")
 
 
 def start_recorded_hub(state_dir: str) -> None:
@@ -10544,8 +11286,7 @@ def main_send(state_dir: str, params: Dict[str, Any]) -> Any:
         raise HubError(
             "HUB_OUTDATED",
             "the running hub does not keep the read-only mark, so nothing was sent; restart it on this version: "
-            f"python3 {shlex.quote(os.path.abspath(__file__))} hub stop --state-dir {shlex.quote(state_dir)} && "
-            f"{_hub_start_command(state_dir, recorded=True)}",
+            f"{_restart_command(state_dir, recorded=True)}",
             status=409,
         ) from exc
 
@@ -10604,6 +11345,7 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
     shutdown_event = threading.Event()
     http_srv: Optional[SubdotsHTTPServer] = None
     ctrl_srv: Optional[ControlSocketServer] = None
+    ctrl_th = http_th = None
     wd_th: Optional[threading.Thread] = None
     previous: Dict[Any, Any] = {}
 
@@ -10619,7 +11361,7 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
             usage_cmd=usage_cmd,
             connectors=connectors,
         )
-        sock_path, sock_tmp_dir = socket_path_for(state_dir)
+        sock_path, sock_tmp_dir = ("", None) if WINDOWS else socket_path_for(state_dir)
 
         def trigger_stop() -> None:
             assert core is not None
@@ -10654,6 +11396,8 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
             "strict_steering": bool(settings["strict_steering"]),
             "require_astra_ack": bool(settings["require_astra_ack"]),
         }
+        if WINDOWS:
+            runtime_doc.update(process_birth=fs.process_birth(os.getpid()), control_port=ctrl_srv.server_address[1], control_key=ctrl_srv.control_key)
         write_private_atomic(rt_path, json.dumps(runtime_doc, indent=1) + "\n", mode=0o600)
         # What this hub runs with and from where, so a main-session command can start it again the same way after
         # it stops; starting it also lifts a hold set by `hub stop`.
@@ -10691,17 +11435,20 @@ def run_hub_foreground(a: argparse.Namespace) -> int:
         while not shutdown_event.is_set():
             shutdown_event.wait(0.5)
     finally:
+        shutdown_event.set()
         if core is not None:
             core.wake_hub.stop_all()
         if ctrl_srv is not None:
             with contextlib.suppress(Exception):
-                ctrl_srv.shutdown()
+                if ctrl_th is not None and ctrl_th.is_alive():
+                    ctrl_srv.shutdown()
                 ctrl_srv.server_close()
         if http_srv is not None:
             with contextlib.suppress(Exception):
-                http_srv.shutdown()
+                if http_th is not None and http_th.is_alive():
+                    http_srv.shutdown()
                 http_srv.server_close()
-        if wd_th is not None:
+        if wd_th is not None and wd_th.is_alive():
             wd_th.join(timeout=2.0)
         if core is not None:
             core.close()
@@ -10764,8 +11511,7 @@ def cmd_hub_start(a: argparse.Namespace) -> int:
         if rec is not None and rec["flags"] != _hub_start_flags(_ran_with(a)):
             print(
                 f"subdots: HUB runs with other flags (pid={existing.get('pid')}); to apply yours: "
-                f"python3 {shlex.quote(os.path.abspath(__file__))} hub stop --state-dir {shlex.quote(state_dir)} "
-                f"&& {_hub_start_command(state_dir)} <your flags>",
+                f"{_restart_command(state_dir, recorded=False)}",
                 file=sys.stderr,
             )
             return 2
@@ -10788,7 +11534,7 @@ def cmd_hub_start(a: argparse.Namespace) -> int:
 
     log_path = os.path.join(state_dir, "hub.log")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    log_fd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | nofollow | os.O_NONBLOCK, 0o600)
+    log_fd = fs.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | nofollow | fs.O_NONBLOCK, 0o600)
     opened = False
     try:
         fst = os.fstat(log_fd)
@@ -10802,6 +11548,7 @@ def cmd_hub_start(a: argparse.Namespace) -> int:
             os.fchmod(log_fd, 0o600)
         else:
             os.chmod(log_path, 0o600)
+        log_offset = fst.st_size
         log_fh = os.fdopen(log_fd, "ab")
         opened = True
     except BaseException:
@@ -10815,7 +11562,8 @@ def cmd_hub_start(a: argparse.Namespace) -> int:
             stdin=subprocess.DEVNULL,
             stdout=log_fh,
             stderr=log_fh,
-            start_new_session=True,
+            start_new_session=not WINDOWS,
+            creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | 8) if WINDOWS else 0,  # DETACHED_PROCESS
         )
     finally:
         log_fh.close()
@@ -10826,7 +11574,15 @@ def cmd_hub_start(a: argparse.Namespace) -> int:
     while time.monotonic() < deadline:
         if proc.poll() is not None and not _hub_lock_held(state_dir):
             # A child that lost hub.lock to a concurrent starter is not a failure: wait for that hub to answer.
-            die(f"hub exited prematurely with code {proc.returncode}; check {log_path}", code=3)
+            detail = ""
+            with contextlib.suppress(OSError):
+                with os.fdopen(fs.open(log_path, os.O_RDONLY | nofollow | fs.O_NONBLOCK), "rb") as log:
+                    # Only expose diagnostics from this attempt, never a previous run or arbitrary hook output.
+                    log.seek(log_offset)
+                    for line in log.read(8192).decode("utf-8", "replace").splitlines():
+                        if line.startswith("subdots: "):
+                            detail = ": " + sanitize_terminal(redact(line[9:]))
+            die(f"hub exited prematurely with code {proc.returncode}{detail}; check {log_path}", code=3)
         try:
             st = control_rpc(state_dir, "hub.status", timeout=1.5)
             if not getattr(a, "show_token", False):
@@ -10879,6 +11635,9 @@ def _pid_matches_subdots_hub(pid: int, state_dir: str) -> bool:
     if pid <= 0 or pid == os.getpid() or not pid_alive(pid):
         return False
     try:
+        if WINDOWS:
+            rt = read_runtime(state_dir)
+            return rt["pid"] == pid and rt.get("process_birth") == fs.process_birth(pid)
         proc = subprocess.run(
             ["ps", "-ww", "-p", str(pid), "-o", "uid=,command="],
             capture_output=True,
@@ -10929,7 +11688,7 @@ def cmd_hub_stop(a: argparse.Namespace) -> int:
         return 0
     pid = int(rt.get("pid") or 0)
     started_at = rt.get("started_at")
-    if not pid_alive(pid):
+    if not pid_alive(pid) or (WINDOWS and not _pid_matches_subdots_hub(pid, state_dir)):
         _cleanup_stale_hub_files(state_dir, rt)
         if a.json:
             print(json.dumps({"ok": True, "pid": pid, "stale_cleaned": True}))
@@ -10951,8 +11710,9 @@ def cmd_hub_stop(a: argparse.Namespace) -> int:
             and cur_rt.get("started_at") == started_at
             and _pid_matches_subdots_hub(pid, state_dir)
         ):
-            with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGTERM)
+            if not WINDOWS:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGTERM)
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline and pid_alive(pid):
                 time.sleep(0.05)
@@ -11504,8 +12264,8 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
             th = threading.Thread(target=_handle_req, args=(req,), daemon=True)
             with flight_lock:
                 in_flight = [f for f in in_flight if f[0].is_alive()]
+                th.start()
                 in_flight.append((th, is_blocking, time.monotonic() + own_timeout))
-            th.start()
         if not closing.is_set():
             with flight_lock:
                 input_done.set()
@@ -11541,6 +12301,8 @@ def resolve_hub_url(state_dir: str, explicit_url: Optional[str]) -> str:
     url = url.rstrip("/")
     if not explicit_url and not os.environ.get("SUBDOTS_HUB_URL"):
         _STATE_DIR_HUB_URLS.add(url)
+        if WINDOWS:
+            _WINDOWS_HUBS[url] = rt
     return url
 
 
@@ -11550,6 +12312,8 @@ def session_cache_path(state_dir: str, agent_id: str, explicit_path: Optional[st
         return os.path.abspath(os.path.expanduser(explicit_path))
     sess_dir = os.path.join(state_dir, "sessions")
     ensure_private_dir(sess_dir)
+    if WINDOWS:
+        agent_id = "agent-" + hashlib.sha256(agent_id.encode()).hexdigest()
     return os.path.join(sess_dir, f"{agent_id}.json")
 
 
@@ -11564,9 +12328,9 @@ def _read_agent_session_doc(state_dir: str, agent_id: str, explicit_path: Option
         raise OSError(f"{path} is not a regular file")
     if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
         raise OSError(f"{path} owner mismatch")
-    if (st.st_mode & 0o077) != 0:
+    if (not fs.is_private(path) if WINDOWS else (st.st_mode & 0o077) != 0):
         raise OSError(f"{path} permissions too open")
-    fd = os.open(path, os.O_RDONLY | nofollow | os.O_NONBLOCK)
+    fd = fs.open(path, os.O_RDONLY | nofollow | fs.O_NONBLOCK)
     opened = False
     try:
         fst = os.fstat(fd)
@@ -11574,7 +12338,7 @@ def _read_agent_session_doc(state_dir: str, agent_id: str, explicit_path: Option
             raise OSError(f"{path} is not a regular file")
         if hasattr(os, "geteuid") and fst.st_uid != os.geteuid():
             raise OSError(f"{path} owner mismatch")
-        if (fst.st_mode & 0o077) != 0:
+        if (not fs.is_private(path) if WINDOWS else (fst.st_mode & 0o077) != 0):
             raise OSError(f"{path} permissions too open")
         with os.fdopen(fd, "rb") as fh:
             opened = True
@@ -11588,6 +12352,8 @@ def _read_agent_session_doc(state_dir: str, agent_id: str, explicit_path: Option
     doc = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(doc, dict):
         raise ValueError("invalid session cache format")
+    if WINDOWS and doc.get("agent_id") != agent_id:
+        raise ValueError("session belongs to a different agent")
     return doc
 
 
@@ -11653,6 +12419,14 @@ def _is_loopback_host(hostname: Optional[str]) -> bool:
 def _parse_and_validate_hub_url(hub_url: str, route: str) -> urllib.parse.SplitResult:
     if not isinstance(hub_url, str) or any(c in hub_url for c in ("\x00", "\r", "\n", "\t")):
         raise ValueError("hub_url contains invalid control characters")
+    if WINDOWS and hub_url in _WINDOWS_HUBS:
+        rt = _WINDOWS_HUBS[hub_url]
+        try:
+            same_hub = fs.process_birth(rt["pid"]) == rt.get("process_birth")
+        except OSError:
+            same_hub = False
+        if not same_hub or not _pid_matches_subdots_hub(rt["pid"], rt["state_dir"]):
+            raise HubError("HUB_UNAVAILABLE", "recorded local hub has stopped", status=503)
     url = hub_url.rstrip("/") + route
     safe_url = redact(hub_url)
     try:
@@ -11713,6 +12487,7 @@ def http_post(hub_url: str, route: str, payload: Dict[str, Any], timeout: float 
 
 # Base URLs this process read from its state dir's runtime.json: they belong to that state dir's hub.
 _STATE_DIR_HUB_URLS: Set[str] = set()
+_WINDOWS_HUBS: Dict[str, Dict[str, Any]] = {}
 
 
 def _rehomed_hub_url(state_dir: Optional[str], hub_url: str) -> Optional[str]:
@@ -11744,6 +12519,8 @@ def _rehomed_hub_url(state_dir: Optional[str], hub_url: str) -> Optional[str]:
         else:
             fresh = str(rt["http_url"]).rstrip("/")
             _STATE_DIR_HUB_URLS.add(fresh)
+        if WINDOWS:
+            _WINDOWS_HUBS[fresh] = rt
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return fresh if fresh != base else None
@@ -11873,7 +12650,8 @@ def run_agent_wait_loop(
                     poll_payload["readback"] = pending_readback
                 if pending_profile_sha is not None:
                     poll_payload["profile_sha"] = pending_profile_sha
-                res = http_post(
+                post = fs.interruptible(http_post) if WINDOWS else http_post
+                res = post(
                     hub_url,
                     "/agent/poll",
                     poll_payload,
@@ -12222,6 +13000,10 @@ def _terminate_process_group(
     proc_lock: Optional[threading.Lock] = None,
     reaped_flag: Optional[List[bool]] = None,
 ) -> None:
+    if WINDOWS:
+        proc.kill_tree()
+        return
+
     def _is_alive() -> bool:
         leader_alive = not (reaped_flag and reaped_flag[0]) and (proc.poll() is None)
         if leader_alive:
@@ -12390,16 +13172,8 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
         for k, v in os.environ.items()
         if k not in ("SUBDOTS_SESSION_TOKEN", "SUBDOTS_AGENT_TOKEN", "SUBDOTS_HUB_TOKEN")
     }
-    try:
-        proc = subprocess.Popen(
-            cmd_args,
-            cwd=a.cwd or None,
-            env=child_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-    except OSError as exc:
+
+    def _start_error(exc: Exception) -> HubError:
         with contextlib.suppress(HubError):
             http_post(
                 hub_url,
@@ -12416,7 +13190,7 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
                     "interrupted_by": None,
                 },
             )
-        raise
+        return HubError("EXEC_FAILED", str(exc), status=500)
 
     ring = bytearray()
     ring_cap = 16384
@@ -12447,8 +13221,18 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
                 except (BrokenPipeError, OSError):
                     stdout_broken = True
 
-    drain_th = threading.Thread(target=_drain_output, daemon=True)
-    drain_th.start()
+    try:
+        proc = (fs.GroupProcess if WINDOWS else subprocess.Popen)(
+            cmd_args,
+            cwd=a.cwd or None,
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        drain_th = _start_output_reader(proc, _drain_output)
+    except (OSError, RuntimeError) as exc:
+        raise _start_error(exc) from exc
 
     done_event = threading.Event()
     sig_aborted = False
@@ -12528,14 +13312,15 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
         raise _ExecSignalAbort()
 
     previous_sigs = {s: signal.getsignal(s) for s in SIGNALS}
-    for s in SIGNALS:
-        signal.signal(s, _on_exec_sig)
-
     watch_th = threading.Thread(target=_watch_interrupt, daemon=True)
-    watch_th.start()
-
     try:
         try:
+            for s in SIGNALS:
+                signal.signal(s, _on_exec_sig)
+            watch_th.start()
+            if WINDOWS:
+                while proc.poll() is None:
+                    time.sleep(0.05)
             rc = proc.wait()
             with proc_lock:
                 reaped_flag[0] = True
@@ -12547,7 +13332,7 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
             rc = proc.wait()
             with proc_lock:
                 reaped_flag[0] = True
-        except BaseException:
+        except BaseException as exc:
             done_event.set()
             _abort_watch_conn()
             _terminate_process_group(proc.pid, proc, grace_s, proc_lock=proc_lock, reaped_flag=reaped_flag)
@@ -12555,8 +13340,12 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
                 proc.wait(timeout=1.0)
             with proc_lock:
                 reaped_flag[0] = True
+            if isinstance(exc, (RuntimeError, OSError)):
+                raise _start_error(exc) from exc
             raise
     finally:
+        if WINDOWS:
+            proc.close_tree()
         for s, h in previous_sigs.items():
             signal.signal(s, h)
 
@@ -12579,14 +13368,16 @@ def cmd_agent_exec(a: argparse.Namespace) -> int:
     norm_tail = normalize_spin_output(tail)
     stderr_hash = hashlib.sha256(norm_tail.encode("utf-8")).hexdigest()[:16] if rc != 0 else ""
 
-    status = "interrupted" if interrupted else ("completed" if rc == 0 else "failed")
+    status = "interrupted" if interrupted or sig_aborted else ("completed" if rc == 0 else "failed")
     interrupted_by = intr_msgs[0]["id"] if interrupted and intr_msgs else None
 
     fin_res: Dict[str, Any] = {}
     if interrupted or sig_aborted:
         done_event.set()
         _abort_watch_conn()
-        watch_th.join(timeout=1.0)
+        # A signal can abort Thread.start before there is anything to join.
+        if watch_th.is_alive():
+            watch_th.join(timeout=1.0)
         try:
             fin_res, _ = agent_http_post(
                 state_dir,
@@ -12805,6 +13596,8 @@ def cmd_local_provision(a: argparse.Namespace) -> int:
         if getattr(a, "show_token", False):
             print(f"  session_token={shown['session_token']} agent_token={shown['agent_token']}")
         if getattr(a, "brief", False):
+            cli = (f"& {fs.powershell_quote(sys.executable)} -B {fs.powershell_quote(os.path.abspath(__file__))}"
+                   if WINDOWS else "python3 tools/subdots.py")
             astra_prof = shown.get("astra_profile") or astra_profile_bundle(a.role, mode="sub-dots")
             astra_ro = bool(astra_prof.get("read_only", astra_prof.get("role") == "reviewer"))
             astra_txt = shown.get("astra_profile_text") or astra_prof["full"]
@@ -12824,8 +13617,8 @@ def cmd_local_provision(a: argparse.Namespace) -> int:
                         f"Hub HTTP URL: {shown['agent_http_url']}",
                         f"Reverse MCP URL: {shown['agent_mcp_url']}",
                         "Ack / Step:",
-                        f"  python3 tools/subdots.py agent register {a.agent} --dot {a.dot} --project {a.project} --role {astra_prof['role']}",
-                        f"  python3 tools/subdots.py agent ack {a.agent} --profile-sha {astra_prof['sha256']}",
+                        f"  {cli} agent register {a.agent} --dot {a.dot} --project {a.project} --role {astra_prof['role']}",
+                        f"  {cli} agent ack {a.agent} --profile-sha {astra_prof['sha256']}",
                         "",
                         astra_txt,
                         "--- [/MODE_2_AGENT_BRIEF] ---",
@@ -13046,6 +13839,8 @@ def cmd_local_ask(a: argparse.Namespace) -> int:
 
 def _one_line_shell_word(s: str) -> str:
     """One shell word for `s` on one line: shlex quoting, or bash/zsh $'...' when `s` holds control characters."""
+    if WINDOWS:
+        return _shell_quote(s)
     if not any(ord(c) < 0x20 or ord(c) == 0x7F for c in s):
         return shlex.quote(s)
     named = {"\\": "\\\\", "'": "\\'", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
@@ -13061,17 +13856,17 @@ def _held_question_text(a: argparse.Namespace, state_dir: str, mid: str, text_bo
     if not getattr(a, "is_ask", False):
         return text
     parts = [
-        "python3", shlex.quote(os.path.abspath(__file__)), "ask", shlex.quote(a.agent),
-        "--task", shlex.quote(a.task), "--text", _one_line_shell_word(text_body),
+        _python_command(os.path.abspath(__file__)), "ask", _shell_quote(a.agent),
+        "--task", _shell_quote(a.task), "--text", _one_line_shell_word(text_body),
     ]
     if a.project:
-        parts += ["--project", shlex.quote(a.project)]
+        parts += ["--project", _shell_quote(a.project)]
     if getattr(a, "dot", None):
-        parts += ["--dot", shlex.quote(a.dot)]
+        parts += ["--dot", _shell_quote(a.dot)]
     if a.require_readback:
         parts.append("--require-readback")
-    parts += ["--request-id", shlex.quote(a.request_id), "--timeout", shlex.quote(str(a.timeout)),
-              "--state-dir", shlex.quote(state_dir)]
+    parts += ["--request-id", _shell_quote(a.request_id), "--timeout", _shell_quote(str(a.timeout)),
+              "--state-dir", _shell_quote(state_dir)]
     if a.json:
         parts.append("--json")
     return f"{text}; then wait for its reply (same question, not a new one): {' '.join(parts)}"
@@ -13264,7 +14059,7 @@ def cmd_install_git_hooks(a: argparse.Namespace) -> int:
     proc = subprocess.run(
         ["git", "-C", ws, "rev-parse", "--git-path", "hooks"],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         check=False,
     )
     if proc.returncode != 0 or not (proc.stdout or "").strip():
@@ -13272,12 +14067,12 @@ def cmd_install_git_hooks(a: argparse.Namespace) -> int:
     common_proc = subprocess.run(
         ["git", "-C", ws, "rev-parse", "--git-common-dir"],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         check=False,
     )
     raw_hooks = proc.stdout.strip()
     hooks_cand = raw_hooks if os.path.isabs(raw_hooks) else os.path.join(ws, raw_hooks)
-    if os.path.islink(hooks_cand):
+    if _is_link(hooks_cand):
         raise ValueError(f"refusing symlinked hooks directory {hooks_cand!r}")
     hooks_dir = os.path.realpath(hooks_cand)
     raw_common = (common_proc.stdout or ".git").strip()
@@ -13291,7 +14086,7 @@ def cmd_install_git_hooks(a: argparse.Namespace) -> int:
         removed: List[str] = []
         for hname in hook_names:
             hp = os.path.join(hooks_dir, hname)
-            if os.path.islink(hp) or not os.path.exists(hp):
+            if _is_link(hp) or not os.path.exists(hp):
                 continue
             body = read_regular_text(hp, max_bytes=65536) or ""
             if "# subdots-managed-hook" in body:
@@ -13303,9 +14098,10 @@ def cmd_install_git_hooks(a: argparse.Namespace) -> int:
             print(f"GIT_HOOKS_UNINSTALLED dir={hooks_dir} removed={','.join(removed) or 'none'}")
         return 0
 
-    py_q = shlex.quote(sys.executable)
-    subdots_q = shlex.quote(os.path.abspath(__file__))
-    state_q = shlex.quote(state_dir)
+    # Git for Windows invokes its own sh, whose quoted paths use forward slashes.
+    py_q = shlex.quote(pathlib.Path(sys.executable).as_posix())
+    subdots_q = shlex.quote(pathlib.Path(os.path.abspath(__file__)).as_posix())
+    state_q = shlex.quote(pathlib.Path(state_dir).as_posix())
     pinned = validate_token("agent", a.agent) if getattr(a, "agent", None) else ""
     ag_setup = f'AG={shlex.quote(pinned)}\n' if pinned else 'AG="${SUBDOTS_AGENT:-}"\n'
     ag_guard = (
@@ -13346,7 +14142,7 @@ def cmd_install_git_hooks(a: argparse.Namespace) -> int:
     installed: List[str] = []
     for hname, content in scripts.items():
         hp = os.path.join(hooks_dir, hname)
-        if os.path.islink(hp):
+        if _is_link(hp):
             raise ValueError(f"refusing to overwrite symlink hook {hp!r}")
         if os.path.exists(hp):
             existing = read_regular_text(hp, max_bytes=65536) or ""
@@ -13366,15 +14162,18 @@ def _atomic_write_host_file(path: str, content: str, mode: int, backup: bool = F
     abs_path = os.path.abspath(os.path.expanduser(path))
     parent = os.path.dirname(abs_path)
     base_name = os.path.basename(abs_path)
-    if os.path.islink(parent):
+    if _is_link(parent):
         raise OSError(f"refusing symlinked parent directory {parent!r}")
-    if os.path.islink(abs_path):
+    if _is_link(abs_path):
         raise OSError(f"refusing symlinked target file {abs_path!r}")
     os.makedirs(parent, mode=0o755, exist_ok=True)
+    if WINDOWS:
+        fs.check_hook_parent(parent)
+        mode = 0o600
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_dir = getattr(fs, "O_DIRECTORY", 0)
     o_nb = getattr(os, "O_NONBLOCK", 0)
-    dir_fd = os.open(parent, os.O_RDONLY | o_dir | nofollow | o_nb)
+    dir_fd = fs.open(parent, os.O_RDONLY | o_dir | nofollow | o_nb)
     bak_path = None
     try:
         st_p = os.fstat(dir_fd)
@@ -13384,13 +14183,13 @@ def _atomic_write_host_file(path: str, content: str, mode: int, backup: bool = F
             raise OSError(f"{parent} owner mismatch")
         existing_bytes: Optional[bytes] = None
         try:
-            st_cur = os.lstat(base_name, dir_fd=dir_fd)
+            st_cur = fs.lstat(base_name, dir_fd=dir_fd)
             if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISREG(st_cur.st_mode) or st_cur.st_nlink != 1:
                 raise OSError(f"{abs_path} must be a regular unlinked file")
             if hasattr(os, "geteuid") and st_cur.st_uid != os.geteuid():
                 raise OSError(f"{abs_path} owner mismatch")
             if backup:
-                rfd = os.open(base_name, os.O_RDONLY | nofollow | o_nb, dir_fd=dir_fd)
+                rfd = fs.open(base_name, os.O_RDONLY | nofollow | o_nb, dir_fd=dir_fd)
                 opened_r = False
                 try:
                     with os.fdopen(rfd, "rb") as rfh:
@@ -13409,7 +14208,7 @@ def _atomic_write_host_file(path: str, content: str, mode: int, backup: bool = F
             bak_name = f"{base_name}.bak-dotomation-{ts}"
             if os.path.lexists(os.path.join(parent, bak_name)):
                 bak_name = f"{bak_name}-{secrets.token_hex(3)}"
-            bfd = os.open(bak_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | o_nb, mode, dir_fd=dir_fd)
+            bfd = fs.open(bak_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | o_nb, mode, dir_fd=dir_fd)
             opened_b = False
             try:
                 with os.fdopen(bfd, "wb") as bfh:
@@ -13427,7 +14226,7 @@ def _atomic_write_host_file(path: str, content: str, mode: int, backup: bool = F
             bak_path = os.path.join(parent, bak_name)
 
         tmp_name = f".{base_name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
-        tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | o_nb, mode, dir_fd=dir_fd)
+        tfd = fs.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | o_nb, mode, dir_fd=dir_fd)
         opened_t = False
         try:
             with os.fdopen(tfd, "w", encoding="utf-8") as tfh:
@@ -13438,20 +14237,20 @@ def _atomic_write_host_file(path: str, content: str, mode: int, backup: bool = F
                 tfh.flush()
                 os.fsync(tfh.fileno())
             try:
-                st_cur = os.lstat(base_name, dir_fd=dir_fd)
+                st_cur = fs.lstat(base_name, dir_fd=dir_fd)
                 if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISREG(st_cur.st_mode) or st_cur.st_nlink != 1:
                     raise OSError(f"{abs_path} must be a regular unlinked file")
                 if hasattr(os, "geteuid") and st_cur.st_uid != os.geteuid():
                     raise OSError(f"{abs_path} owner mismatch")
             except FileNotFoundError:
                 pass
-            os.replace(tmp_name, base_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            fs.replace(tmp_name, base_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
             if not opened_t:
                 with contextlib.suppress(OSError):
                     os.close(tfd)
             with contextlib.suppress(OSError):
-                os.unlink(tmp_name, dir_fd=dir_fd)
+                fs.unlink(tmp_name, dir_fd=dir_fd)
             raise
     finally:
         with contextlib.suppress(OSError):
@@ -13468,6 +14267,8 @@ def _check_clean_dest_tree(root_path: str, is_file_target: bool = False) -> str:
         raise ValueError("destination path must not contain newlines or NUL bytes")
     abs_root = os.path.abspath(os.path.expanduser(root_path))
     euid = os.geteuid() if hasattr(os, "geteuid") else None
+    if WINDOWS:
+        fs.validate_path(abs_root)
     cur = abs_root
     while True:
         try:
@@ -13480,6 +14281,8 @@ def _check_clean_dest_tree(root_path: str, is_file_target: bool = False) -> str:
             else:
                 st_chk = st
             if cur == abs_root and is_file_target:
+                if WINDOWS:
+                    fs.check_hook_parent(cur)
                 if not stat.S_ISREG(st_chk.st_mode) or st_chk.st_nlink != 1:
                     raise ValueError(f"target file must be a regular unlinked file: {cur!r}")
                 if euid is not None and st_chk.st_uid != euid:
@@ -13487,9 +14290,11 @@ def _check_clean_dest_tree(root_path: str, is_file_target: bool = False) -> str:
             else:
                 if not stat.S_ISDIR(st_chk.st_mode):
                     raise ValueError(f"ancestor must be a directory: {cur!r}")
+                if WINDOWS:
+                    fs.check_hook_parent(cur, ancestor=cur != abs_root)
                 if euid is not None and st_chk.st_uid not in (0, euid):
                     raise ValueError(f"untrusted directory owner for {cur!r}")
-                if (st_chk.st_mode & 0o002) and not (st_chk.st_mode & stat.S_ISVTX):
+                if not WINDOWS and (st_chk.st_mode & 0o002) and not (st_chk.st_mode & stat.S_ISVTX):
                     raise ValueError(f"refusing unsticky world-writable directory {cur!r}")
         except FileNotFoundError:
             pass
@@ -13498,7 +14303,7 @@ def _check_clean_dest_tree(root_path: str, is_file_target: bool = False) -> str:
             break
         cur = nxt
     resolved = os.path.realpath(abs_root)
-    if os.path.islink(resolved):
+    if _is_link(resolved):
         raise ValueError(f"refusing symlink path component {resolved!r}")
     return resolved
 
@@ -13557,6 +14362,15 @@ def cmd_install_host_hooks(a: argparse.Namespace) -> int:
             "UserPromptSubmit": f"{env_prefix} {py_q} -B {sd_q} hook pre-invocation --state-dir {st_q}",
             "Stop": f"{env_prefix} {py_q} -B {sd_q} hook stop --state-dir {st_q}",
         }
+        if WINDOWS:
+            defaults = {"DOTS_MODE": mode_val, "DOTS_DOT": dot_val, "DOTS_OPS_BASE": ops_val}
+            # Pass values as data to an isolated Python process. cmd.exe has no POSIX env prefix.
+            bootstrap = ("import os,runpy,sys,json; os.environ.update(json.loads(sys.argv.pop(1))); "
+                         "sys.argv.pop(0); runpy.run_path(sys.argv[0],run_name='__main__')")
+            values = json.dumps({k: v for k, v in defaults.items() if v})
+            mapping = {event: subprocess.list2cmdline([py_abs, "-I", "-B", "-c", bootstrap, values,
+                                                       subdots_abs, "hook", action, "--state-dir", state_dir])
+                       for event, action in zip(mapping, ("session-start", "pre-invocation", "stop"))}
         for ev_name, cmd_str in mapping.items():
             cur_list = hooks_map.get(ev_name)
             cleaned: List[Any] = []
@@ -13595,9 +14409,11 @@ def cmd_install_host_hooks(a: argparse.Namespace) -> int:
     hooks_subdir = os.path.join(plugin_dir, "hooks")
     plugin_json_path = os.path.join(plugin_dir, "plugin.json")
     hooks_json_path = os.path.join(plugin_dir, "hooks.json")
-    runner_sh_path = os.path.join(hooks_subdir, "run-hook.sh")
+    runner_sh_path = os.path.join(hooks_subdir, "run-hook.py" if WINDOWS else "run-hook.sh")
     for pchk in (plugin_json_path, hooks_json_path, hooks_subdir, runner_sh_path):
-        if os.path.islink(pchk):
+        if WINDOWS:
+            _check_clean_dest_tree(pchk, is_file_target=pchk != hooks_subdir)
+        if _is_link(pchk):
             raise ValueError(f"refusing symlink in plugin target {pchk!r}")
 
     plugin_name = "dotomation-subagent-hooks" if is_sub else "dotomation-hooks"
@@ -13656,7 +14472,7 @@ def cmd_install_host_hooks(a: argparse.Namespace) -> int:
         *env_exports,
         'MODE="${1:-doctor}"',
         'if [ "$#" -gt 0 ]; then shift; fi',
-        'if ! out=$("${PY_BIN}" -B "${SUBDOTS_PY}" hook "${MODE}" "$@" 2>/dev/null); then',
+        'if ! out=$("${PY_BIN}" -B "${SUBDOTS_PY}" hook "${MODE}" "$@"); then',
         "  printf '{}\\n'",
         "  exit 0",
         "fi",
@@ -13668,6 +14484,22 @@ def cmd_install_host_hooks(a: argparse.Namespace) -> int:
     ]
     runner_sh = "\n".join(runner_lines) + "\n"
 
+    if WINDOWS:
+        defaults = {"SUBDOTS_STATE_DIR": state_dir, "DOTS_MODE": mode_val, "DOTS_DOT": dot_val,
+                    "DOTS_OPS_BASE": ops_val, "SUBDOTS_ASTRA_ROLE": role_val if is_sub else None}
+        runner_sh = (
+            "# subdots-managed-host-hook\nimport os, subprocess, sys\n"
+            f"for name, value in {defaults!r}.items():\n"
+            "    if value: os.environ.setdefault(name, value)\n"
+            f"sys.exit(subprocess.call([sys.executable, '-I', '-B', {subdots_abs!r}, 'hook', "
+            "*(sys.argv[1:] or ['doctor'])]))\n"
+        )
+        for group in hooks_doc.values():
+            for commands in group.values():
+                for item in commands:
+                    item["command"] = subprocess.list2cmdline(
+                        [py_abs, "-I", "-B", runner_sh_path, item["command"].split()[-1]])
+
     if os.path.lexists(runner_sh_path):
         existing_sh = read_regular_text(runner_sh_path, max_bytes=65536) or ""
         if "# subdots-managed-host-hook" not in existing_sh and not force:
@@ -13678,13 +14510,16 @@ def cmd_install_host_hooks(a: argparse.Namespace) -> int:
             raise ValueError(f"plugin {plugin_json_path!r} already exists; pass --force to replace")
     if os.path.lexists(hooks_json_path):
         existing_hj = read_regular_text(hooks_json_path, max_bytes=65536) or ""
-        if ("./hooks/run-hook.sh" not in existing_hj or "subdots-" not in existing_hj) and not force:
+        if (os.path.basename(runner_sh_path) not in existing_hj or "subdots-" not in existing_hj) and not force:
             raise ValueError(f"hooks manifest {hooks_json_path!r} already exists; pass --force to replace")
 
     if not dry_run:
+        if WINDOWS:
+            _atomic_write_host_file(runner_sh_path, runner_sh, mode=0o600)
         _atomic_write_host_file(plugin_json_path, json.dumps(plugin_doc, ensure_ascii=False, indent=2) + "\n", mode=0o644)
         _atomic_write_host_file(hooks_json_path, json.dumps(hooks_doc, ensure_ascii=False, indent=2) + "\n", mode=0o644)
-        _atomic_write_host_file(runner_sh_path, runner_sh, mode=0o755)
+        if not WINDOWS:
+            _atomic_write_host_file(runner_sh_path, runner_sh, mode=0o755)
 
     files_written = [plugin_json_path, hooks_json_path, runner_sh_path]
     if a.json:
@@ -13714,7 +14549,7 @@ def _hook_state_lock(state_dir: str):
         lock_path = os.path.join(state_dir, "hook_state.lock")
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | nofollow | os.O_NONBLOCK, 0o600)
+            fd = fs.open(lock_path, os.O_CREAT | os.O_RDWR | nofollow | fs.O_NONBLOCK, 0o600)
         except OSError:
             yield
             return
@@ -13756,7 +14591,7 @@ def _hook_state_is_trusted_dir(state_dir: str) -> bool:
         return False
     if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
         return False
-    if (st.st_mode & 0o077) != 0:
+    if (not fs.is_private(state_dir) if WINDOWS else (st.st_mode & 0o077) != 0):
         return False
     return True
 
@@ -13803,7 +14638,7 @@ def _hook_sqlite_files_safe(db_path: str) -> bool:
             stat.S_ISLNK(st.st_mode)
             or not stat.S_ISREG(st.st_mode)
             or st.st_nlink != 1
-            or (stat.S_IMODE(st.st_mode) & 0o077) != 0
+            or (not fs.is_private(p) if WINDOWS else (stat.S_IMODE(st.st_mode) & 0o077) != 0)
             or (hasattr(os, "geteuid") and st.st_uid != os.geteuid())
         ):
             return False
@@ -13827,7 +14662,7 @@ def cmd_prompt(a: argparse.Namespace) -> int:
 def _hook_read_bounded_json_dirfd(dir_fd: int, filename: str, max_bytes: int = 262144) -> Optional[Dict[str, Any]]:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     nonblock = getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(filename, os.O_RDONLY | nofollow | nonblock, dir_fd=dir_fd)
+    fd = fs.open(filename, os.O_RDONLY | nofollow | nonblock, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or st.st_size > max_bytes:
@@ -13897,6 +14732,18 @@ def _hook_read_loop_track(ops_base: str, dot: str, track: str) -> Optional[Dict[
     }
 
 
+def _hook_read_runtime(state_dir: str) -> Tuple[Dict[str, Any], bool]:
+    """Read the runtime and check liveness against the same directory identity in both hooks."""
+    try:
+        rt = read_runtime(state_dir)
+    except (OSError, ValueError):
+        return {}, False
+    # read_runtime already requires an exact match to the canonical state directory on Windows.
+    matches = WINDOWS or rt.get("state_dir") == os.path.abspath(state_dir)
+    pid = rt["pid"]
+    return rt, matches and pid > 1 and pid_alive(pid)
+
+
 def _hook_read_subagent_hub(state_dir: str, agent_id: Optional[str] = None) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "hub_alive": False,
@@ -13909,17 +14756,7 @@ def _hook_read_subagent_hub(state_dir: str, agent_id: Optional[str] = None) -> D
     }
     if not _hook_state_is_trusted_dir(state_dir):
         return out
-    rt: Dict[str, Any] = {}
-    with contextlib.suppress(OSError, ValueError):
-        rt = read_runtime(state_dir)
-    pid = rt.get("pid")
-    out["hub_alive"] = bool(
-        isinstance(pid, int)
-        and not isinstance(pid, bool)
-        and pid > 1
-        and pid_alive(pid)
-        and rt.get("state_dir") == os.path.abspath(state_dir)
-    )
+    rt, out["hub_alive"] = _hook_read_runtime(state_dir)
     out["require_astra_ack"] = bool(rt.get("require_astra_ack"))
     if isinstance(rt.get("ops_base"), str) and rt.get("ops_base"):
         out["ops_base"] = rt.get("ops_base")
@@ -13929,7 +14766,7 @@ def _hook_read_subagent_hub(state_dir: str, agent_id: Optional[str] = None) -> D
     if not db_exists or not agent_id or not TOKEN_RE.fullmatch(agent_id):
         return out
     imm = "" if out["hub_alive"] else "&immutable=1"
-    uri = f"file:{urllib.parse.quote(os.path.abspath(db_path))}?mode=ro{imm}"
+    uri = f"{pathlib.Path(db_path).absolute().as_uri()}?mode=ro{imm}"
     conn: Optional[sqlite3.Connection] = None
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=0.3)
@@ -14250,17 +15087,7 @@ def _hook_read_snapshot(state_dir: str) -> Dict[str, Any]:
     }
     if not _hook_state_is_trusted_dir(state_dir):
         return snap
-    rt: Dict[str, Any] = {}
-    with contextlib.suppress(OSError, ValueError):
-        rt = read_runtime(state_dir)
-    pid = rt.get("pid")
-    hub_alive = bool(
-        isinstance(pid, int)
-        and not isinstance(pid, bool)
-        and pid > 1
-        and pid_alive(pid)
-        and rt.get("state_dir") == os.path.abspath(state_dir)
-    )
+    _, hub_alive = _hook_read_runtime(state_dir)
     db_path = os.path.join(state_dir, "subdots.sqlite")
     db_exists = _hook_sqlite_files_safe(db_path)
     snap["hub_alive"] = hub_alive
@@ -14268,7 +15095,7 @@ def _hook_read_snapshot(state_dir: str) -> Dict[str, Any]:
     if not db_exists:
         return snap
     imm = "" if hub_alive else "&immutable=1"
-    uri = f"file:{urllib.parse.quote(os.path.abspath(db_path))}?mode=ro{imm}"
+    uri = f"{pathlib.Path(db_path).absolute().as_uri()}?mode=ro{imm}"
     conn: Optional[sqlite3.Connection] = None
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=0.3)
@@ -15140,6 +15967,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 130
     except (HubError, ValueError, OSError) as exc:
         if is_hook_call:
+            print(f"subdots hook: {type(exc).__name__}: {redact(str(exc))}", file=sys.stderr)
             print("{}")
             return 0
         if isinstance(exc, HubError):
@@ -15157,8 +15985,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 5 if exc.code == "STALE_EPOCH" else 2
         print(f"subdots: {redact(str(exc))}", file=sys.stderr)
         return 2
-    except Exception:
+    except Exception as exc:
         if is_hook_call:
+            print(f"subdots hook: {type(exc).__name__}: {redact(str(exc))}", file=sys.stderr)
             print("{}")
             return 0
         raise

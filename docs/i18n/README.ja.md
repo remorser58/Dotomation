@@ -14,6 +14,8 @@ Dotomation は、Dots エージェントの連携、作業コンテキストの�
 
 ## はじめに
 
+4 つのツールは Windows 10・11、macOS、Linux で個別に実行できます。Windows では PowerShell またはコマンドプロンプトで `py -B tools/dots.py --help` を実行してください。ツールが表示するコマンドは PowerShell 用です。ローカル監視には PATH 上の `sh` または Git for Windows が必要です。`render-service --target windows` はタスク スケジューラ用の XML を出力するだけで、登録は行いません。
+
 まず [メイン README](../../README.md) のモード比較を読み、選んだモードのガイドに進んでください。標準ライブラリを使うツールには Python 3.9 以降が必要です。利用を許可されたホストとエージェント経路だけを設定します。
 
 ## 対応範囲と制限

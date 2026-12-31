@@ -6,6 +6,8 @@ Verification: run all three Python 3.9/3.12/3.14 unittest suites sequentially wi
 
 ## The first exception: `tools/dots_monitor.py`
 
+All four standalone tools support Windows 10 and 11, macOS and Linux. Keep the embedded Windows block byte-identical. Use `py -B` on Windows and PowerShell for printed commands. The local monitor probe requires `sh` on PATH or Git for Windows.
+
 Read-only activity observer ([monitoring](workflows/monitoring.md)) comparing live records, daemon request counts / retained-session health, and GitHub evidence using Python stdlib + `ssh`/`gh`. Never mutates monitored hosts or installs background schedules.
 
 ## The second exception: `tools/dots.py`
@@ -15,8 +17,8 @@ Single-file Python 3.9+ stdlib helper ([direct mail](workflows/direct-mail.md#st
 ## The third exception: `tools/subdots.py` (Mode 2: `sub-dots`)
 
 Single-file Python 3.9+ stdlib Reverse Bridge Hub (`tools/subdots.py`, [Mode 2 README](modes/sub-dots/README.md), [PROTOCOL.md](modes/sub-dots/PROTOCOL.md)):
-- Owner-private `~/.subdots` (`0700`), SQLite WAL (`0600`) with online migrations, Unix control socket (`0600`), local `mcp-stdio` (17 tools including `subdots_astra_profile`, `subdots_dispatch`, and `subdots_batch_status`), loopback HTTP + Reverse Streamable-HTTP MCP (`initialize.instructions` role-bound to `/a/<agent_token>/mcp`), hard steering/readback/`ASTRA_PROFILE_ACK_REQUIRED` per-epoch gates, owner-contract `--astra-role` & `--read-only` reviewer enforcement, `[CONTEXT_CAPSULE]` + Phoenix rollover, anti-spin/anti-false-refusal guards, gated tool proxy (`--enable-tool-proxy`), git pre-commit/pre-push hooks, and local/subagent IDE hooks (`hooks/hooks.json`, `hooks/subagent-hooks.json`, `hook subagent-start|subagent-pre-invocation|subagent-stop`).
+- Owner-private `~/.subdots` (`0700`), SQLite WAL (`0600`) with online migrations, Unix control socket (`0600`) on POSIX or owner-only DACLs and mutually authenticated loopback control on Windows, local `mcp-stdio` (17 tools including `subdots_astra_profile`, `subdots_dispatch`, and `subdots_batch_status`), loopback HTTP + Reverse Streamable-HTTP MCP (`initialize.instructions` role-bound to `/a/<agent_token>/mcp`), hard steering/readback/`ASTRA_PROFILE_ACK_REQUIRED` per-epoch gates, owner-contract `--astra-role` & `--read-only` reviewer enforcement, `[CONTEXT_CAPSULE]` + Phoenix rollover, anti-spin/anti-false-refusal guards, gated tool proxy (`--enable-tool-proxy`), git pre-commit/pre-push hooks, and local/subagent IDE hooks (`hooks/hooks.json`, `hooks/subagent-hooks.json`, `hook subagent-start|subagent-pre-invocation|subagent-stop`).
 
 ## The fourth exception: `tools/dots_pilot.py`
 
-Single-file Python 3.9+ stdlib zero-AI-token Mode 1 pilot (`tools/dots_pilot.py`, [`tools/dots-pilot.example.json`](tools/dots-pilot.example.json)): private `~/.dotomation-pilot` (`0700`/`0600` + `flock`), SHA-256 pinning of `dots.py` & `dots_monitor.py`, preset initialization (`--require-astra-ack`), role-bound `brief` generation via pinned `dots.py prompt`, nonce-authenticated `watch` cycles, cooldown-guarded opt-in daemon heal, and `render-service` template printing (never auto-installs services).
+Single-file Python 3.9+ stdlib zero-AI-token Mode 1 pilot (`tools/dots_pilot.py`, [`tools/dots-pilot.example.json`](tools/dots-pilot.example.json)): private `~/.dotomation-pilot` (`0700`/`0600` and `flock` on POSIX, owner-only DACLs and `LockFileEx` on Windows), SHA-256 pinning of `dots.py` & `dots_monitor.py`, preset initialization (`--require-astra-ack`), role-bound `brief` generation via pinned `dots.py prompt`, nonce-authenticated `watch` cycles, cooldown-guarded opt-in daemon heal, and `render-service` template printing for launchd, systemd and Windows Task Scheduler (never auto-installs services).

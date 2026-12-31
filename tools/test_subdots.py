@@ -37,7 +37,10 @@ import subdots as sd
 
 
 def setUpModule():
-    isolation = mock.patch.dict(os.environ, {"OMATION_MEMORY_WRITER": "off"})
+    home = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(home.cleanup)
+    isolation = mock.patch.dict(os.environ, {"OMATION_MEMORY_WRITER": "off", "DOTS_ASIDE": "",
+                                             "USERPROFILE": home.name, "HOME": home.name})
     isolation.start()
     unittest.addModuleCleanup(isolation.stop)
 
@@ -59,7 +62,7 @@ def cli_run(args, state_dir, stdin_text=None, timeout=20.0, env_extra=None, cwd=
         [sys.executable, os.path.join(TOOLS_DIR, "subdots.py")] + list(args),
         input=stdin_text,
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         timeout=timeout,
         env=env,
         cwd=cwd,
@@ -134,7 +137,8 @@ class HubTestBase(unittest.TestCase):
         """Kill the hub without its cleanup, then hand its PID to another live process (this test runner), as the
         OS did on the host: hub.lock and runtime.json keep naming a PID that is alive but is no subdots hub."""
         rt = sd.read_runtime(self.state_dir)
-        os.kill(rt["pid"], signal.SIGKILL)
+        self.assertNotEqual(rt["pid"], os.getpid())
+        os.kill(rt["pid"], signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
         self.assertTrue(wait_until(lambda: not sd.pid_alive(rt["pid"]), timeout=5.0))
         recycled = os.getpid()
         pathlib.Path(self.state_dir, "hub.lock").write_text(f"{recycled}\n")
@@ -145,6 +149,58 @@ class HubTestBase(unittest.TestCase):
 
 
 class TestHubLifecycleAndSecurity(HubTestBase):
+    def test_failed_start_closes_bound_servers_and_preserves_the_error(self):
+        record = pathlib.Path(self.state_dir, sd.HUB_START_RECORD)
+        record.mkdir(parents=True)
+        for mode, code in ((["--foreground"], 2), ([], 3)):
+            with self.subTest(mode=mode):
+                # Wait on child exit. A server shutdown before serve_forever would block past this deadline.
+                result = cli_run(["hub", "start", "--state-dir", self.state_dir, *mode], self.state_dir, timeout=10)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(record.name, result.stderr)
+                self.assertFalse(sd._hub_lock_held(self.state_dir))
+                self.assertFalse(os.path.exists(sd.runtime_path_for(self.state_dir)))
+        record.rmdir()
+        self.start_hub()
+
+    def test_partial_server_start_never_joins_an_unstarted_thread(self):
+        real_start = threading.Thread.start
+        for server_count in (0, 1, 2):
+            started = []
+            failure = RuntimeError("thread launch failed")
+
+            def start(thread):
+                if len(started) == server_count:
+                    raise failure
+                real_start(thread)
+                started.append(thread)
+
+            complete = threading.Event()
+            failures = []
+            def launch():
+                try:
+                    with mock.patch.object(threading.Thread, "start", start), mock.patch.object(signal, "signal"):
+                        args = sd.build_parser().parse_args(["hub", "start", "--state-dir", self.state_dir, "--foreground"])
+                        sd.run_hub_foreground(args)
+                except Exception as exc:
+                    failures.append(exc)
+                finally:
+                    complete.set()
+
+            runner = threading.Thread(target=launch, daemon=True)
+            runner.start()
+            self.assertTrue(complete.wait(10))
+            runner.join(timeout=1)
+            self.assertEqual(failures, [failure])
+            self.assertFalse(sd._hub_lock_held(self.state_dir))
+
+    def test_hook_refusal_remains_fail_open_with_a_diagnostic(self):
+        link = pathlib.Path(self._tmp.name, "state-link")
+        link.symlink_to(self._tmp.name, target_is_directory=True)
+        result = cli_run(["hook", "doctor", "--state-dir", str(link)], str(link))
+        self.assertEqual((result.returncode, json.loads(result.stdout)), (0, {}))
+        self.assertIn(link.name, result.stderr)
+
     def test_http_post_closes_error_response_after_bounded_read(self):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
@@ -221,10 +277,23 @@ class TestHubLifecycleAndSecurity(HubTestBase):
         res = cli_run(["hub", "start", "--state-dir", long_dir, "--json"], long_dir, timeout=HUB_START_CLI_TIMEOUT)
         self.assertEqual(res.returncode, 0, res.stderr)
         try:
-            self.assertEqual(stat.S_IMODE(os.stat(long_dir).st_mode), 0o700)
+            if sd.WINDOWS:
+                self.assertTrue(sd.fs.is_private(long_dir))
+            else:
+                self.assertEqual(stat.S_IMODE(os.stat(long_dir).st_mode), 0o700)
             rt = sd.read_runtime(long_dir)
-            self.assertEqual(stat.S_IMODE(os.stat(sd.runtime_path_for(long_dir)).st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(os.stat(rt["socket_path"]).st_mode), 0o600)
+            if sd.WINDOWS:
+                self.assertTrue(sd.fs.is_private(sd.runtime_path_for(long_dir)))
+            else:
+                self.assertEqual(stat.S_IMODE(os.stat(sd.runtime_path_for(long_dir)).st_mode), 0o600)
+            if sd.WINDOWS:
+                with socket.create_connection(("127.0.0.1", rt["control_port"]), timeout=2) as sock:
+                    with sock.makefile("rb") as reader:
+                        self.assertEqual(len(reader.read(32)), 32)
+                    sock.sendall(b"x" * 64)
+                    self.assertEqual(sock.recv(1), b"")
+            else:
+                self.assertEqual(stat.S_IMODE(os.stat(rt["socket_path"]).st_mode), 0o600)
             self.assertLessEqual(len(rt["socket_path"].encode("utf-8")), 96)
 
             reg = cli_run(["agent", "register", "w1", "--dot", "DOT-A", "--state-dir", long_dir, "--json"], long_dir)
@@ -344,7 +413,7 @@ class TestReverseSteeringAndDelivery(HubTestBase):
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            text=True, encoding="utf-8",
         ) as wait_proc:
             try:
                 self.assertTrue(
@@ -440,7 +509,7 @@ class TestReverseSteeringAndDelivery(HubTestBase):
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            text=True, encoding="utf-8",
         ) as reply_proc:
             try:
                 # Wait until agent reply shows up in local inbox
@@ -597,7 +666,7 @@ class TestReverseSteeringAndDelivery(HubTestBase):
                      "--timeout", "20", "--chunk", "2", "--json", "--state-dir", self.state_dir],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    text=True,
+                    text=True, encoding="utf-8",
                     env=env,
                 ) as wait_proc:
                     try:
@@ -625,7 +694,7 @@ class TestReverseSteeringAndDelivery(HubTestBase):
              "--timeout", "20", "--json", "--state-dir", self.state_dir],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            text=True, encoding="utf-8",
             env={**os.environ, "SUBDOTS_STATE_DIR": self.state_dir, "PYTHONDONTWRITEBYTECODE": "1"},
         ) as ask_proc:
             try:
@@ -803,6 +872,12 @@ class TestReverseSteeringAndDelivery(HubTestBase):
     def run_printed_command(self, command):
         """Run a command line subdots printed for a person, as a shell would, with its `python3` being this test's
         interpreter."""
+        if sd.WINDOWS:
+            env = dict(os.environ, SUBDOTS_STATE_DIR=self.state_dir)
+            env.pop("DOTS_OPS_BASE", None)
+            return subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                                   command + "; exit $LASTEXITCODE"], env=env, capture_output=True,
+                                  text=True, encoding="utf-8", timeout=HUB_START_CLI_TIMEOUT)
         shim = os.path.join(self._tmp.name, "shim-bin")
         if not os.path.isdir(shim):
             os.makedirs(shim)
@@ -812,7 +887,7 @@ class TestReverseSteeringAndDelivery(HubTestBase):
         env = {k: v for k, v in os.environ.items() if k != "DOTS_OPS_BASE"}
         env.update({"PATH": shim + os.pathsep + env.get("PATH", ""), "SUBDOTS_STATE_DIR": self.state_dir,
                     "PYTHONDONTWRITEBYTECODE": "1"})
-        return subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, timeout=HUB_START_CLI_TIMEOUT, env=env)
+        return subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, encoding="utf-8", timeout=HUB_START_CLI_TIMEOUT, env=env)
 
     def test_held_hub_line_names_a_start_command_that_restores_its_gates(self):
         # A hook whose argv holds a secret-looking webhook URL: it must stay in hub-start.json, never in the line.
@@ -881,7 +956,7 @@ class TestReverseSteeringAndDelivery(HubTestBase):
              "--timeout", "20", "--state-dir", self.state_dir],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            text=True, encoding="utf-8",
             env={**os.environ, "SUBDOTS_STATE_DIR": self.state_dir, "PYTHONDONTWRITEBYTECODE": "1"},
         ) as ask_proc:
             try:
@@ -988,7 +1063,7 @@ class TestReverseSteeringAndDelivery(HubTestBase):
         env.pop("DOTS_OPS_BASE", None)
         proc = subprocess.Popen(
             [sys.executable, os.path.join(TOOLS_DIR, "subdots.py"), "mcp-stdio", "--state-dir", self.state_dir],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env,
         )
         try:
             proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 0, "method": "ping"}) + "\n")
@@ -1016,6 +1091,27 @@ class TestReverseSteeringAndDelivery(HubTestBase):
 
 
 class TestSupervisedExecAndEpochAndWatchdog(HubTestBase):
+    def test_signal_during_exec_watcher_start_finishes_the_run(self):
+        self.start_hub()
+        self.register_agent("w1")
+        original = signal.getsignal(signal.SIGINT)
+        start = threading.Thread.start
+
+        def interrupt(thread):
+            handler = signal.getsignal(signal.SIGINT)
+            if handler is not original:
+                handler(signal.SIGINT, None)
+            start(thread)
+
+        with mock.patch.object(threading.Thread, "start", interrupt), contextlib.redirect_stdout(io.StringIO()):
+            rc = sd.main(["agent", "exec", "w1", "--state-dir", self.state_dir, "--", sys.executable, "-B", "-c", "pass"])
+        self.assertEqual(rc, 130)
+        self.assertIs(signal.getsignal(signal.SIGINT), original)
+        result = cli_run(["await-any", "--after", "0", "--event-type", "exec_finished", "--no-inbox",
+                          "--timeout", "3", "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([e["payload"]["status"] for e in json.loads(result.stdout)["events"]], ["interrupted"])
+
     def test_supervised_exec_mid_command_interrupt_kills_process_group(self):
         self.start_hub()
         self.register_agent("w1")
@@ -1047,7 +1143,7 @@ class TestSupervisedExecAndEpochAndWatchdog(HubTestBase):
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            text=True, encoding="utf-8",
         ) as exec_proc:
             try:
                 gpid_str = wait_until(lambda: os.path.exists(child_pid_file) and pathlib.Path(child_pid_file).read_text().strip(), timeout=5.0)
@@ -1250,7 +1346,7 @@ class TestAntiSpinAndMcpAndMirror(HubTestBase):
         )
         # dots.py board reads mirrored live/memory/mail cleanly without NO-LIVE / STALLED
         env = dict(os.environ, DOTS_OPS_BASE=self.ops_base, PYTHONDONTWRITEBYTECODE="1")
-        board = subprocess.run([sys.executable, os.path.join(TOOLS_DIR, "dots.py"), "board"], env=env, capture_output=True, text=True, timeout=15)
+        board = subprocess.run([sys.executable, os.path.join(TOOLS_DIR, "dots.py"), "board"], env=env, capture_output=True, text=True, encoding="utf-8", timeout=15)
         self.assertEqual(board.returncode, 0, board.stderr)
         self.assertIn("DOT-A w1", board.stdout)
         self.assertIn("T-MIR", board.stdout)
@@ -1274,14 +1370,14 @@ class TestAntiSpinAndMcpAndMirror(HubTestBase):
             "activity": [],
             "github": {"enabled": False, "repos": []},
         }))
-        mon = subprocess.run([sys.executable, os.path.join(TOOLS_DIR, "dots_monitor.py"), "--config", cfg_path, "snapshot", "--no-github", "--json"], capture_output=True, text=True, timeout=15)
+        mon = subprocess.run([sys.executable, os.path.join(TOOLS_DIR, "dots_monitor.py"), "--config", cfg_path, "snapshot", "--no-github", "--json"], capture_output=True, text=True, encoding="utf-8", timeout=15)
         self.assertEqual(mon.returncode, 0, mon.stderr)
         self.assertTrue(any(r["agent"] == "w1" for r in json.loads(mon.stdout)["dots"]["DOT-A"]["agents"]))
 
         # Planting a FIFO in .dots-ops/ must never wedge or crash the Hub
         fifo_path = os.path.join(self.ops_base, "proj", "mail", "fifo-agent", "in.jsonl")
         os.makedirs(os.path.dirname(fifo_path), exist_ok=True)
-        os.mkfifo(fifo_path)
+        os.mkdir(fifo_path) if sd.WINDOWS else os.mkfifo(fifo_path)
         fifo_send = cli_run(["send", "fifo-agent", "task", "T-F", "--project", "proj", "--text", "safe", "--state-dir", self.state_dir], self.state_dir, timeout=5.0)
         self.assertEqual(fifo_send.returncode, 0, fifo_send.stderr)
 
@@ -1333,7 +1429,7 @@ class TestAuditRegressionsAndHardening(HubTestBase):
                 "agent", "reply", "w1", "question", "T-ASK", "--text", "need guidance", "--ref", "file:x",
                 "--chunk", "10.0", "--timeout", "10.0", "--state-dir", self.state_dir, "--json",
             ],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         )
         self.addCleanup(lambda: reply_proc.kill() if reply_proc.poll() is None else None)
         self.assertTrue(
@@ -1492,7 +1588,7 @@ class TestAuditRegressionsAndHardening(HubTestBase):
         escape_dir = os.path.join(self._tmp.name, "outside")
         os.makedirs(escape_dir, exist_ok=True)
         os.makedirs(os.path.join(self.ops_base, "proj", "mail"), exist_ok=True)
-        os.symlink(escape_dir, os.path.join(self.ops_base, "proj", "mail", "sym-agent"))
+        os.symlink(escape_dir, os.path.join(self.ops_base, "proj", "mail", "sym-agent"), target_is_directory=True)
         cli_run(["send", "sym-agent", "task", "T-SYM", "--project", "proj", "--text", "Authorization: Bearer supersecrettoken123", "--state-dir", self.state_dir], self.state_dir)
         self.assertFalse(os.path.exists(os.path.join(escape_dir, "in.jsonl")))
 
@@ -1508,7 +1604,7 @@ class TestAuditRegressionsAndHardening(HubTestBase):
         self.assertFalse(rendered[1].startswith("-"))
         self.assertNotIn("ghp_SecretValue1234567890", rendered[1])
 
-        import fcntl
+        fcntl = sd.fcntl
         lock_fh = open(mail_in, "ab")
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1559,7 +1655,7 @@ class TestAuditRegressionsAndHardening(HubTestBase):
         # ask CLI + events --follow E2E
         ask_proc = subprocess.Popen(
             [sys.executable, os.path.join(TOOLS_DIR, "subdots.py"), "ask", "ch1", "--task", "T-ASK-E2E", "--text", "ok?", "--timeout", "5.0", "--state-dir", self.state_dir, "--json"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         )
         self.addCleanup(lambda: ask_proc.kill() if ask_proc.poll() is None else None)
         ask_mid = wait_until(
@@ -1590,7 +1686,7 @@ class TestAuditRegressionsAndHardening(HubTestBase):
         # Concurrent mcp-stdio: subdots_list_agents responds while subdots_await_reply is blocking
         mcp_proc = subprocess.Popen(
             [sys.executable, os.path.join(TOOLS_DIR, "subdots.py"), "mcp-stdio", "--state-dir", self.state_dir],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         )
         self.addCleanup(lambda: mcp_proc.kill() if mcp_proc.poll() is None else None)
         assert mcp_proc.stdin is not None and mcp_proc.stdout is not None
@@ -1631,8 +1727,13 @@ class TestAuditRegressionsAndHardening(HubTestBase):
         import types
 
         self.start_hub()
+        if sd.WINDOWS:
+            target = os.path.join(self._tmp.name, "한글 session.json")
+            sd.write_private_atomic(target, "test", enforce_parent_dir=False)
+            self.assertTrue(sd.fs.is_private(target))
+            return
         uniq = f"subdots-sticky-sess-{os.getpid()}-{sd.secrets.token_hex(4)}.json"
-        if os.path.isdir("/tmp"):
+        if not sd.WINDOWS and os.path.isdir("/tmp"):
             sess_literal = os.path.join("/tmp", uniq)
             try:
                 r_reg = cli_run(
@@ -1802,12 +1903,13 @@ class TestAuditRegressionsAndHardening(HubTestBase):
         self.register_agent("sig-w")
         wproc = subprocess.Popen(
             [sys.executable, os.path.join(TOOLS_DIR, "subdots.py"), "agent", "wait", "sig-w", "--timeout", "30", "--chunk", "20", "--state-dir", self.state_dir],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sd.WINDOWS else 0,
         )
         try:
             self.assertTrue(wait_until(lambda: json.loads(cli_run(["status", "sig-w", "--state-dir", self.state_dir, "--json"], self.state_dir).stdout)["agent"]["active_poll_count"] > 0))
             t0_sig = time.monotonic()
-            wproc.terminate()
+            wproc.send_signal(signal.CTRL_BREAK_EVENT if sd.WINDOWS else signal.SIGTERM)
             _, werr = wproc.communicate(timeout=2.0)
             self.assertEqual(wproc.returncode, 4, werr)
             self.assertLess(time.monotonic() - t0_sig, 1.0)
@@ -1985,7 +2087,7 @@ class TestRound2RegressionAndHardening(HubTestBase):
         proc = subprocess.Popen(
             [sys.executable, os.path.join(TOOLS_DIR, "subdots.py"), "agent", "exec", "sigign-w",
              "--state-dir", self.state_dir, "--", sys.executable, "-c", child_code],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         )
         try:
             self.assertTrue(wait_until(lambda: os.path.exists(pid_file), timeout=5.0))
@@ -2174,11 +2276,17 @@ class TestRound2RegressionAndHardening(HubTestBase):
             rt = sd.read_runtime(space_dir)
             self.assertTrue(sd._pid_matches_subdots_hub(rt["pid"], space_dir))
             db_path = os.path.join(space_dir, "subdots.sqlite")
-            self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
+            if sd.WINDOWS:
+                self.assertTrue(sd.fs.is_private(db_path))
+            else:
+                self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
             for suffix in ("-wal", "-shm"):
                 aux = db_path + suffix
                 if os.path.exists(aux):
-                    self.assertEqual(stat.S_IMODE(os.stat(aux).st_mode), 0o600)
+                    if sd.WINDOWS:
+                        self.assertTrue(sd.fs.is_private(aux))
+                    else:
+                        self.assertEqual(stat.S_IMODE(os.stat(aux).st_mode), 0o600)
 
             # Idempotent start reports already_running=True, while acquiring raw hub.lock is refused (HUB_ALREADY_RUNNING).
             dup = cli_run(["hub", "start", "--state-dir", space_dir, "--json"], space_dir, timeout=HUB_START_CLI_TIMEOUT)
@@ -2187,7 +2295,10 @@ class TestRound2RegressionAndHardening(HubTestBase):
             with self.assertRaises(sd.HubError) as lock_ctx:
                 sd._acquire_hub_lock(space_dir)
             self.assertEqual(lock_ctx.exception.code, "HUB_ALREADY_RUNNING")
-            self.assertTrue(os.path.exists(rt["socket_path"]))
+            if sd.WINDOWS:
+                self.assertGreater(rt["control_port"], 0)
+            else:
+                self.assertTrue(os.path.exists(rt["socket_path"]))
             self.assertEqual(cli_run(["hub", "status", "--state-dir", space_dir, "--json"], space_dir).returncode, 0)
         finally:
             self.assertEqual(cli_run(["hub", "stop", "--state-dir", space_dir], space_dir).returncode, 0)
@@ -2198,7 +2309,7 @@ class TestRound2RegressionAndHardening(HubTestBase):
         self.assertEqual(res2.returncode, 0, res2.stderr)
         rt2 = sd.read_runtime(space_dir2)
         sock_path2 = rt2["socket_path"]
-        os.kill(rt2["pid"], signal.SIGKILL)
+        os.kill(rt2["pid"], signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
         self.assertTrue(wait_until(lambda: not sd.pid_alive(rt2["pid"]), timeout=3.0))
         stop2 = cli_run(["hub", "stop", "--state-dir", space_dir2], space_dir2, timeout=10.0)
         self.assertEqual(stop2.returncode, 0, stop2.stderr)
@@ -2228,16 +2339,18 @@ class TestRound2RegressionAndHardening(HubTestBase):
         msg_id = json.loads(rep_q.stdout)["reply_id"]
         mcp_proc = subprocess.Popen(
             [sys.executable, os.path.join(TOOLS_DIR, "subdots.py"), "mcp-stdio", "--state-dir", self.state_dir],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         )
         try:
             mcp_proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n")
+            # Drain initialize before waiting for exit. The profile exceeds a Windows pipe buffer.
+            mcp_proc.stdin.flush()
+            self.assertEqual(json.loads(mcp_proc.stdout.readline())["id"], 1)
             mcp_proc.stdin.write(json.dumps({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": {"name": "subdots_await_reply", "arguments": {"agent_id": "wait0-w", "re_id": msg_id, "timeout_s": 20.0}},
             }) + "\n")
             mcp_proc.stdin.flush()
-            time.sleep(0.15)
             t_eof = time.monotonic()
             mcp_proc.stdin.close()
             mcp_proc.stdin = None
@@ -2382,7 +2495,7 @@ def _init_git_repo(repo_dir: str, initial_files: dict) -> None:
         ["git", "-C", repo_dir, "add", "."],
         ["git", "-C", repo_dir, "commit", "--no-gpg-sign", "-m", "init"],
     ):
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=False)
         if proc.returncode != 0:
             raise AssertionError(f"git command failed {cmd}: {proc.stderr or proc.stdout}")
 
@@ -2427,7 +2540,7 @@ class TestEnforcedSteeringAndContracts(HubTestBase):
 
         with subprocess.Popen(
             [sys.executable, "-B", os.path.join(TOOLS_DIR, "subdots.py"), "mcp-stdio", "--state-dir", self.state_dir],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         ) as mcp_proc:
             assert mcp_proc.stdin is not None and mcp_proc.stdout is not None
             def rpc(req):
@@ -2966,7 +3079,7 @@ class TestGatedToolProxyAndHostGuards(HubTestBase):
             {"agent_id": "mcp-tp", "epoch": ep, "session_token": tok, "path": "src/a.py", "target": "    return 1", "replacement": "    return 42"},
         )
         self.assertEqual(pc1, 200, pb1)
-        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(ws, "src", "a.py")).st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(ws, "src", "a.py")).st_mode), 0o666 if sd.WINDOWS else 0o755)
         pc2, pb2 = mcp_call(
             "subdots_patch",
             {"agent_id": "mcp-tp", "epoch": ep, "session_token": tok, "path": "src/new_mod.py", "create": True, "replacement": "NEW = True\n"},
@@ -3062,7 +3175,7 @@ class TestGatedToolProxyAndHostGuards(HubTestBase):
         # Out-of-scope file staged -> real `git commit` rejected by pre-commit hook!
         pathlib.Path(os.path.join(ws, "README.md")).write_text("bad change\n", encoding="utf-8")
         subprocess.run(["git", "-C", ws, "add", "README.md"], check=True)
-        cm_bad = subprocess.run(["git", "-C", ws, "commit", "--no-gpg-sign", "-m", "bad"], capture_output=True, text=True)
+        cm_bad = subprocess.run(["git", "-C", ws, "commit", "--no-gpg-sign", "-m", "bad"], capture_output=True, text=True, encoding="utf-8")
         self.assertNotEqual(cm_bad.returncode, 0)
         self.assertIn("SCOPE_VIOLATION", cm_bad.stderr)
         subprocess.run(["git", "-C", ws, "reset", "HEAD", "--", "README.md"], check=True, capture_output=True)
@@ -3073,16 +3186,16 @@ class TestGatedToolProxyAndHostGuards(HubTestBase):
         mid = sd_res["message"]["id"]
         pathlib.Path(os.path.join(ws, "src", "ok.py")).write_text("v = 2\n", encoding="utf-8")
         subprocess.run(["git", "-C", ws, "add", "src/ok.py"], check=True)
-        cm_unacked = subprocess.run(["git", "-C", ws, "commit", "--no-gpg-sign", "-m", "unacked"], capture_output=True, text=True)
+        cm_unacked = subprocess.run(["git", "-C", ws, "commit", "--no-gpg-sign", "-m", "unacked"], capture_output=True, text=True, encoding="utf-8")
         self.assertNotEqual(cm_unacked.returncode, 0)
         self.assertIn("STEERING_ACK_REQUIRED", cm_unacked.stderr)
 
         self.assertEqual(cli_run(["agent", "ack", "codex:w1", mid, "--state-dir", self.state_dir], self.state_dir).returncode, 0)
-        cm_ok = subprocess.run(["git", "-C", ws, "commit", "--no-gpg-sign", "-m", "good"], capture_output=True, text=True)
+        cm_ok = subprocess.run(["git", "-C", ws, "commit", "--no-gpg-sign", "-m", "good"], capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(cm_ok.returncode, 0, cm_ok.stderr)
 
         # Real `git push origin HEAD` blocked by pre-push hook (PUSH_FORBIDDEN)!
-        push_blk = subprocess.run(["git", "-C", ws, "push", "origin", "HEAD"], capture_output=True, text=True)
+        push_blk = subprocess.run(["git", "-C", ws, "push", "origin", "HEAD"], capture_output=True, text=True, encoding="utf-8")
         self.assertNotEqual(push_blk.returncode, 0)
         self.assertIn("PUSH_FORBIDDEN", push_blk.stderr)
 
@@ -3125,7 +3238,7 @@ class TestLocalAutonomyReactorAndHooks(HubTestBase):
         # Stdio MCP subdots_brief and subdots_await_any also work
         with subprocess.Popen(
             [sys.executable, "-B", os.path.join(TOOLS_DIR, "subdots.py"), "mcp-stdio", "--state-dir", self.state_dir],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         ) as mcp_p2:
             assert mcp_p2.stdin is not None and mcp_p2.stdout is not None
             def rpc2(req):
@@ -3189,8 +3302,8 @@ class TestLocalAutonomyReactorAndHooks(HubTestBase):
         self.assertEqual(missing_db.returncode, 0)
         self.assertEqual(json.loads(missing_db.stdout), {})
 
-        hook_sh = os.path.join(os.path.dirname(TOOLS_DIR), "modes", "sub-dots", "hooks", "run-hook.sh")
-        sh_res = subprocess.run([hook_sh, "doctor"], capture_output=True, text=True, check=False, env={"PATH": os.environ.get("PATH", ""), "HOME": self._tmp.name, "SUBDOTS_STATE_DIR": os.path.join(self._tmp.name, "nonexistent")})
+        hook_sh = os.path.join(os.path.dirname(TOOLS_DIR), "modes", "sub-dots", "hooks", "run-hook.py" if sd.WINDOWS else "run-hook.sh")
+        sh_res = subprocess.run([ *([sys.executable, "-B"] if sd.WINDOWS else []), hook_sh, "doctor"], capture_output=True, text=True, encoding="utf-8", check=False, env={**os.environ, "USERPROFILE": self._tmp.name, "HOME": self._tmp.name, "SUBDOTS_STATE_DIR": os.path.join(self._tmp.name, "nonexistent")})
         self.assertEqual(sh_res.returncode, 0, sh_res.stderr)
         self.assertTrue(json.loads(sh_res.stdout)["ok"])
 
@@ -3296,6 +3409,9 @@ class TestLocalAutonomyReactorAndHooks(HubTestBase):
             conn.commit()
         finally:
             conn.close()
+        if sd.WINDOWS:
+            sd.fs.protect(os.path.dirname(db_path))
+            sd.fs.protect(db_path)
         os.chmod(db_path, 0o600)
 
         # Booting HubCore on legacy DB runs idempotent online ALTER TABLE migrations and creates new tables.
@@ -3510,7 +3626,7 @@ class TestLocalAutonomyReactorAndHooks(HubTestBase):
         os.makedirs(os.path.join(ws, "secrets"), exist_ok=True)
         os.symlink(os.path.join(ws, "src", "app.py"), os.path.join(ws, "secrets", "link"))
         sym_in_src = os.path.join(ws, "src", "sym")
-        os.symlink(outside_dir, sym_in_src)
+        os.symlink(outside_dir, sym_in_src, target_is_directory=True)
         try:
             for g_act, g_path in (
                 ("tool_write", os.path.join(ws, ".git", "config")),
@@ -3646,7 +3762,7 @@ class TestLocalAutonomyReactorAndHooks(HubTestBase):
         pathlib.Path(os.path.join(ws, "src", "app.py")).write_text("ok = 2\n", encoding="utf-8")
         subprocess.run(["git", "-C", ws, "add", "src/app.py"], check=True)
         hook_env = dict(os.environ, SUBDOTS_AGENT="-h")
-        cm_flag = subprocess.run(["git", "-C", ws, "commit", "--no-gpg-sign", "-m", "bypass"], env=hook_env, capture_output=True, text=True)
+        cm_flag = subprocess.run(["git", "-C", ws, "commit", "--no-gpg-sign", "-m", "bypass"], env=hook_env, capture_output=True, text=True, encoding="utf-8")
         self.assertNotEqual(cm_flag.returncode, 0)
         self.assertIn("invalid agent id", cm_flag.stderr)
 
@@ -4485,9 +4601,20 @@ class TestMode2AutonomyAndWatchdogV12(HubTestBase):
 
 
 class TestAstraSubagentHarnessV13(HubTestBase):
+    def test_embedded_windows_support_matches_across_standalone_tools(self):
+        blocks = []
+        for filename in ("dots.py", "subdots.py", "dots_pilot.py", "dots_monitor.py"):
+            data = pathlib.Path(TOOLS_DIR, filename).read_bytes()
+            self.assertEqual(data.count(b"# BEGIN WINDOWS SUPPORT"), 1, filename)
+            block, end, _ = data.split(b"# BEGIN WINDOWS SUPPORT")[1].partition(b"# END WINDOWS SUPPORT")
+            self.assertTrue(end, filename)
+            blocks.append(block)
+        for block in blocks[1:]:
+            self.assertEqual(block, blocks[0])
+
     def test_cross_tool_astra_parity_and_cli_prompt_and_provision_brief_redaction(self):
-        self.assertEqual(d.VERSION, "1.8.0")
-        self.assertEqual(sd.VERSION, "1.8.0")
+        self.assertEqual(d.VERSION, "1.8.1")
+        self.assertEqual(sd.VERSION, "1.8.1")
         self.assertEqual(sd.ASTRA_PROFILE_VERSION, "astra-v2")
         self.assertEqual(sd.ASTRA_SOURCE_PIN, "93982d9f")
         self.assertEqual(sd.DOT_ASSIGNMENT_RULE, d.DOT_ASSIGNMENT_RULE)
@@ -4757,14 +4884,14 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         self.assertEqual(c_clean, 200, b_clean)
 
     def test_subagent_hooks_mode2_mode1_dedup_stop_and_symlink_guards(self):
-        hook_sh = os.path.join(os.path.dirname(TOOLS_DIR), "modes", "sub-dots", "hooks", "run-hook.sh")
+        hook_sh = os.path.join(os.path.dirname(TOOLS_DIR), "modes", "sub-dots", "hooks", "run-hook.py" if sd.WINDOWS else "run-hook.sh")
         missing_dir = os.path.join(self._tmp.name, "mode1-missing-state")
 
         # 1) Hub stopped: doctor + subagent-start via run-hook.sh both succeed cleanly
         doc_sh = subprocess.run(
-            [hook_sh, "doctor", "--state-dir", missing_dir],
-            capture_output=True, text=True, check=False,
-            env={"PATH": os.environ.get("PATH", ""), "HOME": self._tmp.name, "SUBDOTS_STATE_DIR": missing_dir},
+            [ *([sys.executable, "-B"] if sd.WINDOWS else []), hook_sh, "doctor", "--state-dir", missing_dir],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", check=False,
+            env={**os.environ, "USERPROFILE": self._tmp.name, "HOME": self._tmp.name, "SUBDOTS_STATE_DIR": missing_dir},
         )
         self.assertEqual(doc_sh.returncode, 0, doc_sh.stderr)
         doc_json = json.loads(doc_sh.stdout)
@@ -4772,17 +4899,17 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         self.assertIn("reviewer", doc_json["astra_profile_shas"])
 
         zero_arg_static = subprocess.run(
-            ["sh", hook_sh],
-            capture_output=True, text=True, check=False,
-            env={"PATH": os.environ.get("PATH", ""), "HOME": self._tmp.name, "SUBDOTS_STATE_DIR": missing_dir},
+            [sys.executable if sd.WINDOWS else "sh", hook_sh],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", check=False,
+            env={**os.environ, "USERPROFILE": self._tmp.name, "HOME": self._tmp.name, "SUBDOTS_STATE_DIR": missing_dir},
         )
         self.assertEqual(zero_arg_static.returncode, 0, zero_arg_static.stderr)
         self.assertEqual(json.loads(zero_arg_static.stdout)["astra_profile_version"], "astra-v2")
 
         start_sh = subprocess.run(
-            [hook_sh, "subagent-start", "--role", "reviewer", "--mode", "dots-only", "--state-dir", missing_dir],
-            capture_output=True, text=True, check=False,
-            env={"PATH": os.environ.get("PATH", ""), "HOME": self._tmp.name, "SUBDOTS_STATE_DIR": missing_dir},
+            [ *([sys.executable, "-B"] if sd.WINDOWS else []), hook_sh, "subagent-start", "--role", "reviewer", "--mode", "dots-only", "--state-dir", missing_dir],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", check=False,
+            env={**os.environ, "USERPROFILE": self._tmp.name, "HOME": self._tmp.name, "SUBDOTS_STATE_DIR": missing_dir},
         )
         self.assertEqual(start_sh.returncode, 0, start_sh.stderr)
         start_msg = json.loads(start_sh.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
@@ -4797,11 +4924,11 @@ class TestAstraSubagentHarnessV13(HubTestBase):
             [sys.executable, "-B", os.path.join(TOOLS_DIR, "dots.py"), "loop", "init", "DOT-M1", "rev-t",
              "--project", "kice", "--objective", "Analyze items", "--astra-role", "reviewer",
              "--require-astra-ack", "--continuous"],
-            env=dict(os.environ, **m1_env), capture_output=True, text=True, check=False,
+            env=dict(os.environ, **m1_env), capture_output=True, text=True, encoding="utf-8", check=False,
         ).returncode, 0)
         self.assertEqual(subprocess.run(
             [sys.executable, "-B", os.path.join(TOOLS_DIR, "dots.py"), "loop", "enqueue", "DOT-M1", "rev-t", "--title", "Item 1"],
-            env=dict(os.environ, **m1_env), capture_output=True, text=True, check=False,
+            env=dict(os.environ, **m1_env), capture_output=True, text=True, encoding="utf-8", check=False,
         ).returncode, 0)
 
         st_m1 = cli_run(
@@ -4822,7 +4949,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         self.assertEqual(p2, {})
         subprocess.run(
             [sys.executable, "-B", os.path.join(TOOLS_DIR, "dots.py"), "loop", "claim", "DOT-M1", "rev-t", "--agent", "r-m1"],
-            env=dict(os.environ, **m1_env), capture_output=True, text=True, check=False,
+            env=dict(os.environ, **m1_env), capture_output=True, text=True, encoding="utf-8", check=False,
         )
         p3 = json.loads(cli_run(pre_args, missing_dir, stdin_text=json.dumps({"conversationId": "m1-c", "lastUserInput": "go"})).stdout)
         self.assertIn("<astra-subagent-reminder", p3["injectSteps"][0]["systemMessage"]["systemMessage"])
@@ -4834,7 +4961,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         self.assertIn("loop_active=", s_cont["reason"])
         subprocess.run(
             [sys.executable, "-B", os.path.join(TOOLS_DIR, "dots.py"), "loop", "pause", "DOT-M1", "rev-t", "--reason", "done"],
-            env=dict(os.environ, **m1_env), capture_output=True, text=True, check=False,
+            env=dict(os.environ, **m1_env), capture_output=True, text=True, encoding="utf-8", check=False,
         )
         s_paused = json.loads(cli_run(stop_args, missing_dir, stdin_text=json.dumps({"conversationId": "m1-c"})).stdout)
         self.assertEqual(s_paused, {})
@@ -4881,7 +5008,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         self.assertEqual(last_cap, {})
 
         sym_state = os.path.join(self._tmp.name, "sym-state")
-        os.symlink(self.state_dir, sym_state)
+        os.symlink(self.state_dir, sym_state, target_is_directory=True)
         self.assertEqual(json.loads(cli_run(["hook", "subagent-stop", "--agent", "m2-w", "--state-dir", sym_state], self.state_dir, stdin_text=json.dumps({"conversationId": "symc"})).stdout), {})
 
     def test_pre_v13_sqlite_hook_read_and_online_migration(self):
@@ -4982,6 +5109,9 @@ class TestAstraSubagentHarnessV13(HubTestBase):
             conn.commit()
         finally:
             conn.close()
+        if sd.WINDOWS:
+            sd.fs.protect(os.path.dirname(db_path))
+            sd.fs.protect(db_path)
         os.chmod(db_path, 0o600)
 
         # Read-only hook helper works cleanly against pre-v1.3 columns
@@ -5047,7 +5177,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         # Allowing explicit prefix permits allowlisted read-only exec while still blocking python3 & patch
         self.assertEqual(
             cli_run(
-                ["contract", "set", "aud-ro", "--astra-role", "reviewer", "--workspace", ws, "--enable-tools", "--allow-cmd-prefix", "echo", "--state-dir", self.state_dir],
+                ["contract", "set", "aud-ro", "--astra-role", "reviewer", "--workspace", ws, "--enable-tools", "--allow-cmd-prefix", "git" if sd.WINDOWS else "echo", "--state-dir", self.state_dir],
                 self.state_dir,
             ).returncode,
             0,
@@ -5055,7 +5185,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         c_ok, b_ok = http_raw(
             f"{rt['http_url']}/agent/tool/exec",
             method="POST",
-            body={"agent_id": "aud-ro", "epoch": ep_ro, "session_token": tok_ro, "argv": ["echo", "ro-ok"]},
+            body={"agent_id": "aud-ro", "epoch": ep_ro, "session_token": tok_ro, "argv": ["git", "status"] if sd.WINDOWS else ["echo", "ro-ok"]},
         )
         self.assertEqual(c_ok, 200, b_ok)
         c_no, b_no = http_raw(
@@ -5259,6 +5389,9 @@ class TestAstraSubagentHarnessV13(HubTestBase):
             conn.commit()
         finally:
             conn.close()
+        if sd.WINDOWS:
+            sd.fs.protect(pre12_dir)
+            sd.fs.protect(pre12_db)
         os.chmod(pre12_db, 0o600)
 
         snap12 = sd._hook_read_snapshot(pre12_dir)
@@ -5305,7 +5438,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
 
         # H-2: read-only allowed_cmd_prefixes blocks dangerous flags, bundled interp flags, attached paths, symlink escapes, and git mutators
         esc_link = os.path.join(ws_git, "escape_dir")
-        os.symlink("/etc", esc_link)
+        os.symlink("/etc", esc_link, target_is_directory=True)
         self.assertEqual(
             cli_run(
                 ["contract", "set", "r2-contractless", "--workspace", ws_git, "--enable-tools",
@@ -5369,7 +5502,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         ws_nongit = os.path.join(self._tmp.name, "r2-nongit")
         os.makedirs(ws_nongit, exist_ok=True)
         pathlib.Path(os.path.join(ws_nongit, "mod.py")).write_text(
-            "import os, pathlib; pathlib.Path('created.txt').write_text('dirty'); os.symlink('/tmp', 'dlink')\n", encoding="utf-8"
+            "import os, pathlib; pathlib.Path('created.txt').write_text('dirty'); os.symlink(os.getcwd(), 'dlink', target_is_directory=True)\n", encoding="utf-8"
         )
         self.register_agent("r2-nongit-ro", role="reviewer")
         self.assertEqual(
@@ -5418,7 +5551,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         mcp_err = subprocess.run(
             [sys.executable, "-B", os.path.join(TOOLS_DIR, "subdots.py"), "mcp-stdio", "--state-dir", os.path.join(self._tmp.name, "no-such-hub")],
             input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "subdots_astra_profile", "arguments": {"role": "sk-mcpsecret123456"}}}) + "\n",
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, encoding="utf-8", check=False,
         )
         self.assertNotIn("sk-mcpsecret123456", mcp_err.stdout)
 
@@ -5515,7 +5648,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
         # 2) awk 'system ("id")', awk -f, grep -nf/etc/passwd, and cwd="sub" relative symlink escapes blocked
         sub_dir = os.path.join(ws_git, "sub")
         os.makedirs(sub_dir, exist_ok=True)
-        os.symlink("/etc", os.path.join(sub_dir, "sub_esc"))
+        os.symlink("/etc", os.path.join(sub_dir, "sub_esc"), target_is_directory=True)
         os.symlink("/etc/passwd", os.path.join(sub_dir, "secret_link"))
         for r4_cwd, r4_argv in (
             (ws_git, ["awk", 'BEGIN { system ("id") }', "src/a.py"]),
@@ -5658,15 +5791,16 @@ class TestAstraSubagentHarnessV13(HubTestBase):
             self.assertEqual(r_sub.returncode, 0, r_sub.stderr)
             sub_out = json.loads(r_sub.stdout)
             self.assertTrue(sub_out["ok"])
-            runner_sh = os.path.join(sub_plugin, "hooks", "run-hook.sh")
-            self.assertEqual(stat.S_IMODE(os.lstat(runner_sh).st_mode), 0o755)
+            runner_sh = os.path.join(sub_plugin, "hooks", "run-hook.py" if sd.WINDOWS else "run-hook.sh")
+            if not sd.WINDOWS:
+                self.assertEqual(stat.S_IMODE(os.lstat(runner_sh).st_mode), 0o755)
             hjson = json.loads(pathlib.Path(os.path.join(sub_plugin, "hooks.json")).read_text(encoding="utf-8"))
-            self.assertEqual(hjson["subdots-subagent-session"]["SessionStart"][0]["command"], "./hooks/run-hook.sh subagent-start")
+            self.assertEqual(hjson["subdots-subagent-session"]["SessionStart"][0]["command"], subprocess.list2cmdline([sys.executable, "-I", "-B", os.path.realpath(runner_sh), "subagent-start"]) if sd.WINDOWS else "./hooks/run-hook.sh subagent-start")
 
             hook_exec = subprocess.run(
-                [runner_sh, "subagent-start"],
+                [ *([sys.executable, "-B"] if sd.WINDOWS else []), runner_sh, "subagent-start"],
                 input=json.dumps({"conversationId": "conv-h1"}),
-                capture_output=True, text=True, check=False, timeout=15.0,
+                capture_output=True, text=True, encoding="utf-8", check=False, timeout=15.0,
             )
             self.assertEqual(hook_exec.returncode, 0, hook_exec.stderr)
             inj = json.loads(hook_exec.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
@@ -5676,8 +5810,8 @@ class TestAstraSubagentHarnessV13(HubTestBase):
 
             # 0-arg execution under POSIX sh must default cleanly to doctor without aborting on shift
             hook_zero = subprocess.run(
-                ["sh", runner_sh],
-                capture_output=True, text=True, check=False, timeout=15.0,
+                [sys.executable if sd.WINDOWS else "sh", runner_sh],
+                capture_output=True, text=True, encoding="utf-8", check=False, timeout=15.0,
             )
             self.assertEqual(hook_zero.returncode, 0, hook_zero.stderr)
             self.assertEqual(json.loads(hook_zero.stdout)["astra_profile_version"], "astra-v2")
@@ -5685,7 +5819,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
             # 2b) Spaces & shell metacharacters in --state-dir / --ops-base must NOT break or execute in run-hook.sh
             pwn_marker = os.path.join(outer, "pwned_marker")
             sp_plugin = os.path.join(outer, "subagent space plugin")
-            sp_ops = os.path.join(outer, f"ops with spaces $(touch {pwn_marker})")
+            sp_ops = os.path.join(outer, "ops with spaces $(id)" if sd.WINDOWS else f"ops with spaces $(touch {pwn_marker})")
             sp_state = os.path.join(outer, "state dir $(id)")
             os.makedirs(sp_ops, mode=0o700, exist_ok=True)
             os.makedirs(sp_state, mode=0o700, exist_ok=True)
@@ -5698,13 +5832,13 @@ class TestAstraSubagentHarnessV13(HubTestBase):
                 sp_state,
             )
             self.assertEqual(r_sp.returncode, 0, r_sp.stderr)
-            sp_runner = os.path.join(sp_plugin, "hooks", "run-hook.sh")
+            sp_runner = os.path.join(sp_plugin, "hooks", "run-hook.py" if sd.WINDOWS else "run-hook.sh")
             env_clean = {k: v for k, v in os.environ.items() if k not in ("SUBDOTS_STATE_DIR", "DOTS_OPS_BASE", "DOTS_MODE", "DOTS_DOT", "SUBDOTS_ASTRA_ROLE")}
             sp_exec = subprocess.run(
-                [sp_runner, "subagent-start"],
+                [ *([sys.executable, "-B"] if sd.WINDOWS else []), sp_runner, "subagent-start"],
                 input=json.dumps({"conversationId": "conv-sp1"}),
                 env=env_clean,
-                capture_output=True, text=True, check=False, timeout=15.0,
+                capture_output=True, text=True, encoding="utf-8", check=False, timeout=15.0,
             )
             self.assertEqual(sp_exec.returncode, 0, sp_exec.stderr)
             self.assertFalse(os.path.exists(pwn_marker))
@@ -5727,7 +5861,7 @@ class TestAstraSubagentHarnessV13(HubTestBase):
 
             # Symlink parent & unsticky world-writable ancestor protection
             sym_parent = os.path.join(outer, "sym_parent")
-            os.symlink(outer, sym_parent)
+            os.symlink(outer, sym_parent, target_is_directory=True)
             bad_dest = cli_run(
                 [
                     "install-host-hooks", "--target", "antigravity",
@@ -5736,13 +5870,14 @@ class TestAstraSubagentHarnessV13(HubTestBase):
                 self.state_dir,
             )
             self.assertNotEqual(bad_dest.returncode, 0)
-            unsticky = os.path.join(outer, "world_unsticky")
-            os.makedirs(unsticky, mode=0o777, exist_ok=True)
-            os.chmod(unsticky, 0o777)
-            self.assertNotEqual(
-                cli_run(["install-host-hooks", "--target", "antigravity", "--dest", os.path.join(unsticky, "plug"), "--state-dir", self.state_dir], self.state_dir).returncode,
-                0,
-            )
+            if not sd.WINDOWS:
+                unsticky = os.path.join(outer, "world_unsticky")
+                os.makedirs(unsticky, mode=0o777, exist_ok=True)
+                os.chmod(unsticky, 0o777)
+                self.assertNotEqual(
+                    cli_run(["install-host-hooks", "--target", "antigravity", "--dest", os.path.join(unsticky, "plug"), "--state-dir", self.state_dir], self.state_dir).returncode,
+                    0,
+                )
 
             # 3) Claude settings.json merge preserves unrelated keys, rejects non-dict hooks cleanly, accepts null hooks, writes 0600 .bak
             bad_claude = os.path.join(outer, "bad_claude.json")
@@ -5761,7 +5896,10 @@ class TestAstraSubagentHarnessV13(HubTestBase):
                 self.state_dir,
             )
             self.assertEqual(r_null_cl.returncode, 0, r_null_cl.stderr)
-            self.assertEqual(stat.S_IMODE(os.lstat(json.loads(r_null_cl.stdout)["backup"]).st_mode), 0o600)
+            if sd.WINDOWS:
+                self.assertTrue(sd.fs.is_private(json.loads(r_null_cl.stdout)["backup"]))
+            else:
+                self.assertEqual(stat.S_IMODE(os.lstat(json.loads(r_null_cl.stdout)["backup"]).st_mode), 0o600)
 
             claude_cfg = os.path.join(outer, "claude_settings.json")
             pathlib.Path(claude_cfg).write_text(json.dumps({
@@ -5775,7 +5913,10 @@ class TestAstraSubagentHarnessV13(HubTestBase):
                 self.state_dir,
             )
             self.assertEqual(r_cl1.returncode, 0, r_cl1.stderr)
-            self.assertEqual(stat.S_IMODE(os.lstat(json.loads(r_cl1.stdout)["backup"]).st_mode), 0o600)
+            if sd.WINDOWS:
+                self.assertTrue(sd.fs.is_private(json.loads(r_cl1.stdout)["backup"]))
+            else:
+                self.assertEqual(stat.S_IMODE(os.lstat(json.loads(r_cl1.stdout)["backup"]).st_mode), 0o600)
             r_cl2 = cli_run(
                 ["install-host-hooks", "--target", "claude", "--dest", claude_cfg, "--mode", "sub-dots", "--json", "--state-dir", self.state_dir],
                 self.state_dir,
@@ -5786,7 +5927,15 @@ class TestAstraSubagentHarnessV13(HubTestBase):
             stop_hooks = merged["hooks"]["Stop"]
             self.assertEqual(len(stop_hooks), 2)
             self.assertEqual(stop_hooks[0]["hooks"][0]["command"], "/usr/bin/other-stop-hook")
-            self.assertIn("subdots.py hook stop", stop_hooks[1]["hooks"][0]["command"])
+            command = stop_hooks[1]["hooks"][0]["command"]
+            if sd.WINDOWS:
+                cmd = sd.fs.split_command(command)
+                self.assertEqual(cmd[0], sys.executable)
+                run = subprocess.run(cmd, input="{}", capture_output=True, text=True, encoding="utf-8", timeout=10)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIsInstance(json.loads(run.stdout), dict)
+            else:
+                self.assertIn("subdots.py hook stop", command)
 
 
 class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
@@ -6437,6 +6586,16 @@ class TestReadOnlySendBindsToTheHubThatTakesIt(HubTestBase):
         self.assertEqual((older_queue, rcs, on_hub), ([], {0: 2, 1: 0, 2: 0}, {"ro-k1": True, "ro-k2": True}))
 
 
+def run_doorbell(cmd, env, fill):
+    if sd.WINDOWS:
+        for placeholder, value in fill.items():
+            cmd = cmd.replace(placeholder, value)
+        argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd + "; exit $LASTEXITCODE"]
+    else:
+        argv = [sys.executable if a == "python3" else fill.get(a, a) for a in shlex.split(cmd)]
+    return subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", timeout=60, env=env)
+
+
 class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
     """The Dots root may read only the doorbell, so its numbered commands must work as written from a fresh shell
     (no hub environment), deliver the message on registration, and land exactly one result for that message."""
@@ -6454,9 +6613,7 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
         env.update(PYTHONDONTWRITEBYTECODE="1")
 
         def run_step(cmd):
-            argv = [sys.executable if a == "python3" else ("probe done" if a == "<the result>" else a)
-                    for a in shlex.split(cmd)]
-            return subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
+            return run_doorbell(cmd, env, {"<the result>": "probe done"})
 
         reg = run_step(commands[1])
         self.assertEqual(reg.returncode, 0, reg.stderr)
@@ -6516,8 +6673,7 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
         fill = {"<the result>": "probe done", "<one line: what you did>": "read the probe, changed nothing"}
 
         def run_step(cmd):
-            argv = [sys.executable if a == "python3" else fill.get(a, a) for a in shlex.split(cmd)]
-            return subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
+            return run_doorbell(cmd, env, fill)
 
         reg = run_step(commands[1])
         self.assertEqual(reg.returncode, 0, reg.stderr)
@@ -6546,9 +6702,7 @@ class TestAssignmentDoorbellRunsAsWritten(HubTestBase):
         env.update(PYTHONDONTWRITEBYTECODE="1")
 
         def run_step(cmd):
-            argv = [sys.executable if a == "python3" else ("probe done" if a == "<the result>" else a)
-                    for a in shlex.split(cmd)]
-            return subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
+            return run_doorbell(cmd, env, {"<the result>": "probe done"})
 
         reg = run_step(commands[1])
         self.assertEqual(reg.returncode, 0, reg.stderr)
@@ -6737,13 +6891,13 @@ class TestDotUsageAfterAnUnansweredDoorbell(HubTestBase):
 
         def kill_check():
             with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGKILL)
+                os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
 
         self.addCleanup(kill_check)
 
         def alive():
             try:
-                os.kill(pid, 0)
+                sd.fs.probe_pid(pid) if sd.WINDOWS else os.kill(pid, 0)
             except ProcessLookupError:
                 return False
             return True
@@ -6815,6 +6969,21 @@ class TestDotUsageStaysWhileWorkWaits(unittest.TestCase):
     def limit_events(self):
         return [e for e in self.core.local_events(limit=1000)["events"] if e["event_type"] == "dot_limit"]
 
+    def test_failed_thread_start_keeps_a_slot_and_allows_the_next_usage_check(self):
+        values = {"agent": "worker", "dot": "DOT-A"}
+        self.core._action_sem = threading.BoundedSemaphore(1)
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("thread launch failed")):
+            with self.assertRaises(RuntimeError):
+                self.core._spawn_cmd_hook([sys.executable, "-c", "pass"], values, "wake_triggered", "worker")
+            with self.assertRaises(RuntimeError):
+                self.core._check_dot_usage("DOT-A", values)
+        self.core._spawn_cmd_hook([sys.executable, "-c", "pass"], values, "wake_triggered", "worker")
+        self.core._check_dot_usage("DOT-A", values)
+        self.tick(0)
+        events = self.core.local_events(limit=100)["events"]
+        self.assertEqual([e["payload"]["exit"] for e in events if e["event_type"] == "wake_triggered"], [0])
+        self.assertEqual(self.reads(), ["DOT-A"])
+
     def test_the_line_stays_while_the_work_waits_and_is_told_once(self):
         mid = self.core.local_send({"agent_id": "probe-1", "kind": "task", "task": "M2-PROBE", "text": "read-only",
                                     "dot": "DOT-A"})["message"]["id"]
@@ -6854,11 +7023,11 @@ class MemoryWriterResolutionTests(unittest.TestCase):
             home = os.path.join(tmp, "home")
             bindir = os.path.join(home, ".local", "bin")
             os.makedirs(bindir)
-            installed = os.path.join(bindir, "omation-memory")
+            installed = os.path.join(bindir, "omation-memory.py" if sd.WINDOWS else "omation-memory")
             with open(installed, "w", encoding="utf-8") as fh:
                 fh.write("#!/bin/sh\nexit 0\n")
             os.chmod(installed, 0o755)
-            with mock.patch.dict(os.environ, {"HOME": home}):
+            with mock.patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}):
                 os.environ.pop("OMATION_MEMORY_WRITER", None)
                 self.assertEqual(sd._memory_writer_path(), (installed, None))
                 os.environ["OMATION_MEMORY_WRITER"] = "off"
@@ -6869,7 +7038,7 @@ class MemoryWriterResolutionTests(unittest.TestCase):
                 self.assertIn("OMATION_MEMORY_WRITER", warning or "")
             empty_home = os.path.join(tmp, "empty-home")
             os.makedirs(empty_home)
-            with mock.patch.dict(os.environ, {"HOME": empty_home}):
+            with mock.patch.dict(os.environ, {"HOME": empty_home, "USERPROFILE": empty_home}):
                 os.environ.pop("OMATION_MEMORY_WRITER", None)
                 self.assertEqual(sd._memory_writer_path(), (None, None))
 
@@ -6882,7 +7051,7 @@ class MneMopiMemoryCaptureTests(HubTestBase):
         self.memory_dir = os.path.join(self._tmp.name, "memory-capture")
         os.makedirs(self.memory_dir, exist_ok=True)
         self.capture_path = os.path.join(self.memory_dir, "captured.jsonl")
-        self.writer = os.path.join(self.memory_dir, "fake-writer")
+        self.writer = os.path.join(self.memory_dir, "fake-writer.py")
         script = (
             "#!%s\n" % sys.executable
             + "import json, os, sys\n"

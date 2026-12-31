@@ -14,6 +14,8 @@ Dotomation 是用于协调 Dots 智能体、保留工作上下文并根据证据
 
 ## 开始使用
 
+四个工具均可在 Windows 10 和 11、macOS 和 Linux 上独立运行。在 Windows 上，可在 PowerShell 或命令提示符中运行 `py -B tools/dots.py --help`。工具输出的命令适用于 PowerShell。本地监控需要 PATH 中的 `sh` 或 Git for Windows。`render-service --target windows` 仅输出任务计划程序的 XML，不会注册任务。
+
 先阅读 [主 README](../../README.md) 的模式比较，再查看对应模式指南。基于标准库的工具需要 Python 3.9 或更高版本。仅配置获得授权的主机和智能体连接路径。
 
 ## 支持范围与限制

@@ -35,11 +35,552 @@ import json
 import re
 import secrets
 import shlex
+import shutil
 import stat
 import subprocess
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
+
+# BEGIN WINDOWS SUPPORT (identical in all four standalone tools)
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    def _windows_support():
+        import ctypes as c
+        from ctypes import wintypes as w
+        import contextlib
+        import functools
+        import msvcrt
+        import os
+        import pathlib
+        import stat
+        import subprocess
+        import sys
+        import types
+        import time
+        import weakref
+
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        security = c.WinDLL("advapi32", use_last_error=True)
+        PTR = c.c_void_p
+        kernel.CreateFileW.restype = kernel.OpenProcess.restype = kernel.CreateJobObjectW.restype = PTR
+        kernel.GetCurrentProcess.restype = kernel.CreateToolhelp32Snapshot.restype = kernel.OpenThread.restype = PTR
+        kernel.LocalFree.argtypes = kernel.CloseHandle.argtypes = [PTR]
+
+
+        def check(result):
+            if not result:
+                raise c.WinError(c.get_last_error())
+            return result
+
+
+        @functools.lru_cache(None)
+        def user_sid(info_class=1):
+            token = PTR()
+            check(security.OpenProcessToken(PTR(kernel.GetCurrentProcess()), 8, c.byref(token)))
+            try:
+                size = w.DWORD()
+                security.GetTokenInformation(token, info_class, None, 0, c.byref(size))
+                info = c.create_string_buffer(size.value)
+                check(security.GetTokenInformation(token, info_class, info, len(info), c.byref(w.DWORD())))
+                return sid_string(PTR.from_buffer(info))
+            finally:
+                kernel.CloseHandle(token)
+
+
+        def sid_string(sid):
+            value = w.LPWSTR()
+            check(security.ConvertSidToStringSidW(sid, c.byref(value)))
+            try:
+                return value.value
+            finally:
+                kernel.LocalFree(value)
+
+
+        def acl_info(path):
+            owner, acl, descriptor = PTR(), PTR(), PTR()
+            error = security.GetNamedSecurityInfoW(os.fspath(path), 1, 5, c.byref(owner), None, c.byref(acl),
+                                                   None, c.byref(descriptor))
+            if error:
+                raise c.WinError(error)
+            try:
+                # An elevated token may assign its default owner group to newly created files.
+                # The sole full-control ACE must still name the user, never that group.
+                if sid_string(owner) not in (user_sid(), user_sid(4)):  # TokenUser, TokenOwner
+                    raise PermissionError(f"owner mismatch: {path}")
+                if not acl or w.WORD.from_address(acl.value + 4).value != 1:
+                    return False
+                ace = PTR()
+                check(security.GetAce(acl, 0, c.byref(ace)))
+                return (c.c_byte.from_address(ace.value).value == 0
+                        and sid_string(PTR(ace.value + 8)) == user_sid()
+                        and w.DWORD.from_address(ace.value + 4).value == 0x1F01FF
+                        and (not os.path.isdir(path) or c.c_byte.from_address(ace.value + 1).value & 3 == 3))
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def is_private(path):
+            try:
+                validate_path(path)
+                return acl_info(path)
+            except OSError:
+                return False
+
+
+        def protect(path):
+            """Install a protected DACL with one full-control ACE for the current user."""
+            validate_path(path)
+            if acl_info(path):
+                return
+            flags = "OICI" if os.path.isdir(path) else ""
+            descriptor, acl = PTR(), PTR()
+            sddl = f"D:P(A;{flags};FA;;;{user_sid()})"
+            check(security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, c.byref(descriptor), None))
+            try:
+                check(security.GetSecurityDescriptorDacl(descriptor, c.byref(w.BOOL()), c.byref(acl), c.byref(w.BOOL())))
+                error = security.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, acl, None)
+                if error:
+                    raise c.WinError(error)
+            finally:
+                kernel.LocalFree(descriptor)
+            if not acl_info(path):
+                raise PermissionError(f"cannot secure {path}")
+
+
+        def validate_path(path):
+            p = pathlib.Path(path).absolute()
+            if len(p.drive) != 2:
+                raise ValueError("expected a local drive")
+            for entry in (*reversed(p.parents), p):
+                if entry.name and reserved_name(entry.name):
+                    raise ValueError(f"invalid Windows path: {entry}")
+                try:
+                    st = os.lstat(entry)
+                except FileNotFoundError:
+                    break
+                if st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise OSError(f"refusing symlink or reparse point: {entry}")
+
+
+        # Directory handles omit FILE_SHARE_DELETE so a traversed directory cannot be renamed.
+        O_DIRECTORY = 1 << 28
+        O_NONBLOCK = 0
+
+
+        def at(path, dir_fd):
+            if dir_fd is None:
+                return os.fspath(path)
+            if not path or reserved_name(path) or any(ch in path for ch in "\\/"):
+                raise ValueError(f"invalid child name: {path}")
+            buf = c.create_unicode_buffer(32768)
+            check(kernel.GetFinalPathNameByHandleW(PTR(msvcrt.get_osfhandle(dir_fd)), buf, len(buf), 0))
+            return os.path.join(buf.value[4:], path)
+
+
+        class SecurityAttributes(c.Structure):
+            _fields_ = [("length", w.DWORD), ("descriptor", PTR), ("inherit", w.BOOL)]
+
+
+        @contextlib.contextmanager
+        def private_attributes(directory=False):
+            sid = user_sid()
+            descriptor = PTR()
+            sddl = f"O:{sid}D:P(A;{'OICI' if directory else ''};FA;;;{sid})"
+            check(security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, c.byref(descriptor), None))
+            try:
+                yield c.byref(SecurityAttributes(c.sizeof(SecurityAttributes), descriptor, False))
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def private_dir(path):
+            validate_path(path)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with private_attributes(directory=True) as attrs:
+                if not kernel.CreateDirectoryW(path, attrs):
+                    if c.get_last_error() != 183 or not os.path.isdir(path):
+                        raise c.WinError(c.get_last_error())
+            protect(path)
+
+
+        def open(path, flags, mode=0o777, *, dir_fd=None):
+            path = at(path, dir_fd)
+            validate_path(path)
+            directory = bool(flags & O_DIRECTORY)
+            private = bool(flags & os.O_CREAT) and mode == 0o600
+            access = 0x80 if directory else 0x80000000  # FILE_READ_ATTRIBUTES or GENERIC_READ
+            if flags & os.O_RDWR:
+                access |= 0x40000000
+            elif flags & os.O_WRONLY:
+                access = 0x40000000
+            creation = (1 if flags & os.O_EXCL else 4) if flags & os.O_CREAT else 3
+            attributes = 0x00200000 | (0x02000000 if directory else 0)  # OPEN_REPARSE_POINT, BACKUP_SEMANTICS
+            with (private_attributes() if private else contextlib.nullcontext()) as attrs:
+                handle = kernel.CreateFileW(path, access, 3, attrs, creation, attributes, None)
+                if handle == PTR(-1).value:
+                    raise c.WinError(c.get_last_error())
+            try:
+                tag = (w.DWORD * 2)()
+                check(kernel.GetFileInformationByHandleEx(PTR(handle), 9, tag, c.sizeof(tag)))
+                if tag[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise OSError(f"refusing reparse point: {path}")
+                if directory != bool(tag[0] & stat.FILE_ATTRIBUTE_DIRECTORY):
+                    raise OSError(f"wrong file type: {path}")
+                fd = msvcrt.open_osfhandle(handle, os.O_BINARY | (flags & (os.O_RDWR | os.O_WRONLY | os.O_APPEND)))
+            except BaseException:
+                kernel.CloseHandle(handle)
+                raise
+            try:
+                held = os.fstat(fd)
+                if not os.path.samestat(held, os.lstat(path)):
+                    raise OSError(f"file changed during open: {path}")
+                if not directory and flags & (os.O_RDWR | os.O_WRONLY):
+                    if held.st_nlink != 1:
+                        raise OSError(f"refusing hardlink: {path}")
+                    if private:
+                        protect(path)
+                    elif flags & os.O_CREAT:
+                        acl_info(path)  # Also reject an append to a file owned by another user.
+                return fd
+            except BaseException:
+                os.close(fd)
+                raise
+
+
+        def lstat(path, *, dir_fd=None):
+            target = at(path, dir_fd)
+            validate_path(target)
+            return os.lstat(target)
+
+
+        def mkdir(path, mode, *, dir_fd):
+            os.mkdir(at(path, dir_fd), mode)
+
+
+        def unlink(path, *, dir_fd):
+            os.unlink(at(path, dir_fd))
+
+
+        def replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+            src, dst = at(src, src_dir_fd), at(dst, dst_dir_fd)
+            validate_path(src)
+            validate_path(dst)
+            for attempt in range(10):
+                try:
+                    return os.replace(src, dst)
+                except PermissionError as exc:
+                    if exc.winerror not in (5, 32) or attempt == 9:
+                        raise
+                    time.sleep(0.01)
+
+
+        LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+
+
+        def flock(file, operation):
+            fd = file if isinstance(file, int) else file.fileno()
+            handle = PTR(msvcrt.get_osfhandle(fd))
+            # Reserve a byte beyond EOF. Windows locks would otherwise block ordinary readers.
+            class Overlapped(c.Structure):
+                _fields_ = [("internal", PTR), ("high", PTR), ("offset", w.DWORD),
+                            ("offset_high", w.DWORD), ("event", PTR)]
+
+            overlapped = c.byref(Overlapped(offset_high=1 << 28))
+            if operation == LOCK_UN:
+                check(kernel.UnlockFileEx(handle, 0, 1, 0, overlapped))
+            elif not kernel.LockFileEx(handle, 3, 0, 1, 0, overlapped):
+                if c.get_last_error() == 33:
+                    raise BlockingIOError("file busy")
+                raise c.WinError(c.get_last_error())
+
+
+        def pid_alive(pid):
+            if not 0 < pid <= 0xffffffff:
+                return False
+            handle = kernel.OpenProcess(0x100000, False, pid)
+            if not handle:
+                return c.get_last_error() == 5
+            try:
+                return kernel.WaitForSingleObject(PTR(handle), 0) == 258
+            finally:
+                kernel.CloseHandle(handle)
+
+
+        def probe_pid(pid):
+            if not pid_alive(pid):
+                raise ProcessLookupError(pid)
+
+
+        class JobLimits(c.Structure):
+            _fields_ = [("process_time", c.c_longlong), ("job_time", c.c_longlong), ("flags", w.DWORD),
+                        ("min_ws", c.c_size_t), ("max_ws", c.c_size_t), ("active", w.DWORD),
+                        ("affinity", c.c_size_t), ("priority", w.DWORD), ("scheduling", w.DWORD),
+                        ("io_counters", c.c_ulonglong * 6), ("memory_limits", c.c_size_t * 4)]
+
+
+        def resume_child(pid):
+            # Popen closes the initial thread handle. A suspended process has only its initial thread.
+            class ThreadEntry(c.Structure):
+                _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("tid", w.DWORD), ("pid", w.DWORD),
+                            ("priority", w.LONG), ("delta", w.LONG), ("flags", w.DWORD)]
+
+            snapshot = PTR(kernel.CreateToolhelp32Snapshot(4, 0))
+            if snapshot.value == PTR(-1).value:
+                raise c.WinError(c.get_last_error())
+            try:
+                entry = ThreadEntry(c.sizeof(ThreadEntry))
+                check(kernel.Thread32First(snapshot, c.byref(entry)))
+                while entry.pid != pid:
+                    check(kernel.Thread32Next(snapshot, c.byref(entry)))
+                thread = PTR(check(kernel.OpenThread(2, False, entry.tid)))
+                try:
+                    if kernel.ResumeThread(thread) == -1:
+                        raise c.WinError(c.get_last_error())
+                finally:
+                    kernel.CloseHandle(thread)
+            finally:
+                kernel.CloseHandle(snapshot)
+
+
+        class GroupProcess(subprocess.Popen):
+            """Assign the suspended child to a kill-on-close job before it can spawn descendants."""
+            def __init__(self, *args, **kwargs):
+                self.job = PTR(check(kernel.CreateJobObjectW(None, None)))
+                self._close_job = weakref.finalize(self, kernel.CloseHandle, self.job)
+                limits = JobLimits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                check(kernel.SetInformationJobObject(self.job, 9, c.byref(limits), c.sizeof(limits)))
+                super().__init__(*args, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | 4, **kwargs)
+                try:
+                    check(kernel.AssignProcessToJobObject(self.job, PTR(int(self._handle))))
+                    resume_child(self.pid)
+                except BaseException:
+                    self.kill()
+                    self.wait()
+                    raise
+
+            def kill_tree(self):
+                if self._close_job.alive:
+                    check(kernel.TerminateJobObject(self.job, 1))
+
+            def close_tree(self):
+                self._close_job()
+
+
+        def run_locked(args, *, pass_fds, env, **kwargs):
+            with contextlib.ExitStack() as stack:
+                if pass_fds:
+                    handle = msvcrt.get_osfhandle(pass_fds[-1])
+                    os.set_handle_inheritable(handle, True)
+                    stack.callback(os.set_handle_inheritable, handle, False)
+                    env["DOTS_RULES_LOCK_FD"] = str(handle)
+                    kwargs["startupinfo"] = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+                return subprocess.run(args, env=env, **kwargs)
+
+
+        @functools.lru_cache(None)
+        def inherited_fd(handle):
+            return msvcrt.open_osfhandle(handle, os.O_RDWR)
+
+
+        def process_table():
+            class Entry(c.Structure):
+                _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD), ("heap", PTR),
+                            ("module", w.DWORD), ("threads", w.DWORD), ("parent", w.DWORD),
+                            ("priority", w.LONG), ("flags", w.DWORD), ("name", w.WCHAR * 260)]
+
+            snapshot = PTR(kernel.CreateToolhelp32Snapshot(2, 0))
+            if snapshot.value == PTR(-1).value:
+                raise c.WinError(c.get_last_error())
+            try:
+                entry = Entry(c.sizeof(Entry))
+                check(kernel.Process32FirstW(snapshot, c.byref(entry)))
+                children = {}
+                seen = set()
+                while True:
+                    seen.add(entry.pid)
+                    name = entry.name.removesuffix(".exe")
+                    children.setdefault(entry.parent, []).append((entry.pid, name))
+                    if not kernel.Process32NextW(snapshot, c.byref(entry)):
+                        if c.get_last_error() != 18:
+                            raise c.WinError(c.get_last_error())
+                        return children, seen
+            finally:
+                kernel.CloseHandle(snapshot)
+
+
+        def process_birth(pid):
+            handle = PTR(check(kernel.OpenProcess(0x1000, False, pid)))
+            try:
+                times = [c.c_ulonglong() for _ in range(4)]
+                check(kernel.GetProcessTimes(handle, *(c.byref(t) for t in times)))
+                return times[0].value
+            finally:
+                kernel.CloseHandle(handle)
+
+
+        def split_command(command):
+            count = c.c_int()
+            parse = c.windll.shell32.CommandLineToArgvW
+            parse.restype = c.POINTER(w.LPWSTR)
+            argv = check(parse(command, c.byref(count)))
+            try:
+                return argv[:count.value]
+            finally:
+                kernel.LocalFree(argv)
+
+
+        def interruptible(call):
+            """Service console signals on the CLI thread while Winsock blocks in a long poll."""
+            from concurrent.futures import Future
+            import threading
+
+            def invoke(*args, **kwargs):
+                future = Future()
+
+                def run():
+                    try:
+                        future.set_result(call(*args, **kwargs))
+                    except BaseException as exc:
+                        future.set_exception(exc)
+
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                while thread.is_alive():
+                    thread.join(0.1)
+                return future.result()
+
+            return invoke
+
+
+        def rules_lock(path, timeout):
+            """One open file description, shared only via an inherited duplicate handle."""
+            validate_path(path)
+            deadline = time.monotonic() + timeout
+            waited = False
+            while True:
+                handle = kernel.CreateFileW(path, 0xC0000000, 0, None, 4, 0x00200000, None)
+                if handle != PTR(-1).value:
+                    fd = msvcrt.open_osfhandle(handle, os.O_RDWR)
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                        os.close(fd)
+                        raise OSError("unsafe dot-rules lock")
+                    return fd
+                if c.get_last_error() != 32 or time.monotonic() >= deadline:
+                    raise c.WinError(c.get_last_error())
+                if not waited:
+                    print(f"LOCK_WAIT {path}: another dot-rules run or init holds it", file=sys.stderr, flush=True)
+                    waited = True
+                time.sleep(0.05)
+
+
+        def inherited_rules_lock(handle, path):
+            buf = c.create_unicode_buffer(32768)
+            check(kernel.GetFinalPathNameByHandleW(PTR(handle), buf, len(buf), 0))
+            if os.path.normcase(buf.value[4:]) != os.path.normcase(os.path.realpath(path)):
+                raise OSError("inherited lock path mismatch")
+            # FileAccessInformation distinguishes a shared attributes-only handle from the writer.
+            access = w.DWORD()
+            status = (PTR * 2)()
+            result = c.WinDLL("ntdll").NtQueryInformationFile(PTR(handle), c.byref(status), c.byref(access), 4, 8)
+            if result != 0 or access.value & 3 != 3:
+                raise OSError("inherited lock requires file read and write access")
+            return inherited_fd(handle)
+
+
+        def copy_acl(source, destination):
+            acl, descriptor = PTR(), PTR()
+            error = security.GetNamedSecurityInfoW(os.fspath(source), 1, 4, None, None, c.byref(acl), None, c.byref(descriptor))
+            if error:
+                raise c.WinError(error)
+            try:
+                if not acl:
+                    raise PermissionError("missing file DACL")
+                error = security.SetNamedSecurityInfoW(os.fspath(destination), 1, 0x80000004, None, None, acl, None)
+                if error:
+                    raise c.WinError(error)
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def check_hook_parent(path, *, ancestor=False):
+            # Windows volume roots can belong to TrustedInstaller.
+            trusted = {user_sid(), "S-1-5-18", "S-1-5-32-544"}
+            sid, domain = c.create_string_buffer(68), c.create_unicode_buffer(256)
+            if security.LookupAccountNameW(None, r"NT SERVICE\TrustedInstaller", sid, c.byref(w.DWORD(len(sid))),
+                                           domain, c.byref(w.DWORD(len(domain))), c.byref(w.DWORD())):
+                trusted.add(sid_string(sid))
+            # Ancestors can allow sibling creation but must not allow path replacement.
+            unsafe = 0x500D0040 if ancestor else 0x500D0156
+            owner, acl, descriptor = PTR(), PTR(), PTR()
+            error = security.GetNamedSecurityInfoW(path, 1, 5, c.byref(owner), None, c.byref(acl), None, c.byref(descriptor))
+            if error:
+                raise c.WinError(error)
+            try:
+                if not acl or sid_string(owner) not in trusted:
+                    raise PermissionError("untrusted hook folder owner or DACL")
+                for index in range(w.WORD.from_address(acl.value + 4).value):
+                    ace = PTR()
+                    check(security.GetAce(acl, index, c.byref(ace)))
+                    kind = c.c_byte.from_address(ace.value).value
+                    if kind == 1 or c.c_byte.from_address(ace.value + 1).value & 8:  # deny or inherit-only
+                        continue
+                    if kind != 0 or (w.DWORD.from_address(ace.value + 4).value & unsafe
+                                     and sid_string(PTR(ace.value + 8)) not in trusted | {"S-1-3-4"}):
+                        raise PermissionError(f"untrusted write access to hook folder {path}")
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def reserved_name(name):
+            if name.endswith((" ", ".")) or any(ord(ch) < 32 or ch in ':*?"<>|' for ch in name):
+                return True
+            if hasattr(os.path, "isreserved"):
+                return os.path.isreserved(name)
+            return name.endswith((" ", ".")) or pathlib.PureWindowsPath(name).is_reserved()
+
+
+        def powershell_quote(value):
+            value = os.fspath(value)
+            # Windows PowerShell treats smart quotes as delimiters too. Keep control characters on one line.
+            if any(ord(ch) < 32 or ch in '"‘’‚‛' for ch in value):
+                import base64
+                data = base64.b64encode(value.encode()).decode("ascii")
+                return f"([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{data}')))"
+            return "'" + value.replace("'", "''") + "'"
+
+        return types.SimpleNamespace(**locals())
+
+    fs = fcntl = _windows_support()
+    if __name__ == "__main__":
+        for _stream in (sys.stdin, sys.stdout, sys.stderr):
+            if _stream is not None:
+                _stream.reconfigure(encoding="utf-8", newline=None if _stream is sys.stdin else "\n")
+else:
+    import fcntl
+    fs = os
+# END WINDOWS SUPPORT
+
+
+def _shell_quote(value):
+    return fs.powershell_quote(value) if WINDOWS else shlex.quote(value)
+
+
+def _python_command(script):
+    if WINDOWS:
+        return f"& {_shell_quote(sys.executable)} -B {_shell_quote(script)}"
+    return f"python3 {shlex.quote(script)}"
+
+
+def _is_link(path):
+    if WINDOWS:
+        try:
+            return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        except FileNotFoundError:
+            return False
+    return os.path.islink(path)
+
 
 TOOL_VERSION = "1.0.0"
 
@@ -331,6 +872,10 @@ def probe_reader(tail_bytes, nonce):
     """One bounded read. A failed tail aborts its frame, even after partial output."""
     return """read_probe() {
   limit=${4:-%d}
+  if [ -n "${dots_native_key:-}" ]; then
+    printf '%%s\\t%s\\t%%s\\t%%s\\t%%s\\t%%s\\n' "$dots_native_key" "$limit" "$1" "$2" "$3"
+    return
+  fi
   if [ -r "$1" ] && size=$(wc -c 2>&1 < "$1"); then
     while [ "${size# }" != "$size" ]; do size=${size# }; done
     case "$size" in ''|*[!0-9]*) ;; *)
@@ -345,7 +890,7 @@ def probe_reader(tail_bytes, nonce):
     esac
   fi
   printf '%%s\\n' "$3"
-} 3>&1""" % (tail_bytes, nonce)
+} 3>&1""" % (tail_bytes, nonce, nonce)
 
 
 def ledger_script(root, dots, tail_bytes, nonce, roster_max_bytes=None, loops_root=None, loop_max_bytes=None):
@@ -395,6 +940,8 @@ def ledger_script(root, dots, tail_bytes, nonce, roster_max_bytes=None, loops_ro
 def _remote_path(path):
     """Quote a path for the remote shell, expanding a leading ~ to $HOME."""
     text = str(path)
+    if WINDOWS and os.path.splitdrive(text)[0]:
+        text = text.replace("\\", "/")
     if text.startswith("~/"):
         return '"$HOME"/' + shlex.quote(text[2:])
     if text == "~":
@@ -984,11 +1531,7 @@ STALLED_WORK_STATUSES = ("starting", "recovering")
 # it no daemon has the database open, so the file alone is complete and immutable=1
 # reads it without creating either; otherwise mode=ro joins the live WAL read-only.
 _WORK_PROBE_PY = r'''
-import json, os, sqlite3, sys
-try:
-    from urllib.parse import quote
-except ImportError:
-    from urllib import quote
+import json, os, pathlib, sqlite3, sys
 limit = __LIMIT__
 keys = ("work_id", "title", "status", "desired_state", "blocker_json", "created_at",
         "updated_at", "successor_work_id", "prime_state")
@@ -1001,7 +1544,7 @@ for index, data_dir in enumerate(sys.argv[2:]):
         rec["state"] = "missing" if os.path.isdir(data_dir) else "nodir"
         continue
     live = os.path.exists(db + "-wal") or os.path.exists(db + "-shm")
-    uri = "file:%s?mode=ro%s" % (quote(os.path.abspath(db)), "" if live else "&immutable=1")
+    uri = "%s?mode=ro%s" % (pathlib.Path(db).absolute().as_uri(), "" if live else "&immutable=1")
     try:
         con = sqlite3.connect(uri, uri=True, timeout=5)
         try:
@@ -1277,6 +1820,12 @@ def loop_findings(dot, loops, host, loops_root, now, minutes, max_bytes, errors)
                          _shell_word(base), dot, track, key_arg, shlex.quote(title or key), prio)
             if host not in (None, "", "local", "localhost"):
                 action = "on %s, %s" % (host, action)
+            elif WINDOWS:
+                script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dots.py")
+                key_arg = "" if title and _loop_key(title) == key else " --key " + _shell_quote(key)
+                action = (f"if it should still run, re-queue it: $env:DOTS_OPS_BASE={_shell_quote(os.path.expanduser(base))}; "
+                          f"{_python_command(script)} loop enqueue {dot} {track}{key_arg} "
+                          f"--title {_shell_quote(title or key)} --priority {prio}")
             reason = one_line(item.get("reason"), 160)
             hard = bool(item.get("hard_stop"))
             what = "loop %s item %s%s" % (track, item["id"], ' "%s"' % one_line(title, 80) if title else "")
@@ -1991,6 +2540,46 @@ def watch(config, transport, interval, as_json, out=sys.stdout):
 # transport
 
 
+def _local_shell():
+    if not WINDOWS:
+        return "/bin/sh"
+    shell = shutil.which("sh")
+    if shell:
+        return shell
+    git = shutil.which("git")
+    if git:
+        # Both Git's cmd launcher and a direct bin/git.exe are shipped beside bin/sh.exe.
+        candidate = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(git))), "bin", "sh.exe")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _read_windows_samples(dump, marker):
+    """Use the caller's Windows access rights. An MSYS shell may have backup privileges."""
+    lines = []
+    for row in dump.split("\n"):
+        if not row.startswith(marker + "\t"):
+            lines.append(row)
+            continue
+        _, nonce, limit, path, header, unreadable = row.split("\t")
+        try:
+            # Open the same handle we read. Check every component for reparse points.
+            with os.fdopen(fs.open(path, os.O_RDONLY), "rb") as fh:
+                size = os.fstat(fh.fileno()).st_size
+                start = max(0, size - int(limit))
+                fh.seek(start)
+                data = fh.read(size - start)
+        except (ValueError, OSError):
+            lines.append(unreadable)
+            continue
+        if len(data) != size - start:
+            lines.append(unreadable)
+            continue
+        lines.extend([f"{header} {size}", data.decode("utf-8", "replace"), f"==END {nonce}"])
+    return "\n".join(lines)
+
+
 class Transport:
     def __init__(self, timeout=25, gh_timeout=25):
         self.timeout = timeout
@@ -1998,18 +2587,35 @@ class Transport:
 
     def run(self, host, script):
         """Run one read-only shell script on a host; return (stdout, error)."""
+        marker = None
         if host in (None, "", "local", "localhost"):
-            cmd = ["/bin/sh", "-c", script]
+            shell = _local_shell()
+            if not shell:
+                return None, "local monitor needs sh on PATH or Git for Windows with sh.exe"
+            if WINDOWS:
+                python = shlex.quote(sys.executable.replace("\\", "/"))
+                marker = new_nonce()
+                home = shlex.quote(os.path.expanduser("~").replace("\\", "/"))
+                script = f'HOME={home}\ndots_native_key={marker}\npython3() {{ {python} "$@"; }}\n' + script
+            cmd = [shell, "-c", script]
         else:
             # "--" ends ssh's options, so a configured host can never be parsed as one.
             cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
                    "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
                    "--", host, script]
+        output, error = self._run_command(host, cmd)
+        if marker and not error:
+            output = _read_windows_samples(output, marker)
+        return output, error
+
+    def _run_command(self, host, cmd):
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                   timeout=self.timeout)
-        except FileNotFoundError:
-            return None, "ssh not found"
+        except OSError as exc:
+            if host in (None, "", "local", "localhost"):
+                return None, f"local shell probe failed ({exc.__class__.__name__})"
+            return None, "ssh not found" if isinstance(exc, FileNotFoundError) else f"ssh failed ({exc.__class__.__name__})"
         except subprocess.TimeoutExpired:
             return None, "timed out after %ss" % self.timeout
         # Shell/SSH diagnostics can contain private paths or arbitrary file data.
@@ -2021,7 +2627,7 @@ class Transport:
     def gh(self, endpoint, jq):
         cmd = ["gh", "api", endpoint, "--jq", jq]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                   timeout=self.gh_timeout)
         except FileNotFoundError:
             return None, "gh not found"
@@ -2055,7 +2661,7 @@ def default_config_path():
 def load_config(path):
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
+        fd = fs.open(path, os.O_RDONLY | nofollow | fs.O_NONBLOCK)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):

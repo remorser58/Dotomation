@@ -3,12 +3,13 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 SUBDOTS_PY="${SCRIPT_DIR}/../../../tools/subdots.py"
 if [ ! -f "${SUBDOTS_PY}" ]; then
+  printf 'subdots hook: missing %s\n' "${SUBDOTS_PY}" >&2
   printf '{}\n'
   exit 0
 fi
 MODE="${1:-doctor}"
 if [ "$#" -gt 0 ]; then shift; fi
-if ! out=$(python3 -B "${SUBDOTS_PY}" hook "${MODE}" "$@" 2>/dev/null); then
+if ! out=$(python3 -B "${SUBDOTS_PY}" hook "${MODE}" "$@"); then
   printf '{}\n'
   exit 0
 fi

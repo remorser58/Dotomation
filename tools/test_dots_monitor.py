@@ -326,6 +326,12 @@ class TestLedgerFraming(unittest.TestCase):
             self.assertIn("==END", dump["0"]["text"])
             self.assertIsNone(dump["1"]["text"])
 
+    def test_missing_local_shell_is_a_probe_error(self):
+        with mock.patch.object(dm, "WINDOWS", True), mock.patch.object(dm.shutil, "which", return_value=None):
+            output, error = dm.Transport(10, 10).run("local", "exit 0")
+        self.assertIsNone(output)
+        self.assertIn("sh", error)
+
     def test_unreadable_live_files_and_activity_logs_are_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
             dot = Path(tmp) / "DOT-A"
@@ -335,9 +341,16 @@ class TestLedgerFraming(unittest.TestCase):
                                (dot / "roster.json", '{"slots": []}'),
                                (log, log_line(1))):
                 path.write_text(text, encoding="utf-8")
-                path.chmod(0)
-                if os.access(path, os.R_OK):
-                    self.skipTest("the test user can read files with mode 000")
+                if dm.WINDOWS:
+                    # Deny read data but retain directory enumeration and deletion for cleanup.
+                    subprocess.run(["icacls", str(path), "/deny", "*" + dm.fs.user_sid() + ":(RD)"],
+                                   check=True, capture_output=True, timeout=10)
+                    with self.assertRaises(PermissionError):
+                        path.read_bytes()
+                else:
+                    path.chmod(0)
+                    if os.access(path, os.R_OK):
+                        self.skipTest("the test user can read files with mode 000")
             config = base_config(activity=[{"dot": "DOT-A", "host": "local", "path": str(log)}])
             config["ledger"]["root"] = tmp
             snapshot = dm.build_snapshot(config, dm.Transport(10, 10), NOW)
@@ -694,7 +707,8 @@ class TestRelease103(unittest.TestCase):
                 class FailedRead(dm.Transport):
                     def run(self, host, script):
                         stub = failed_tool + "() { " + result + "; }\n"
-                        return super().run(host, stub + script)
+                        # Exercise the POSIX reader that also runs on remote hosts.
+                        return self._run_command(host, [dm._local_shell(), "-c", stub + script])
                 snap = dm.build_snapshot(config, FailedRead(), NOW)
                 table = dm.render_table(snap)
                 self.assertIn("DOTS_ERROR ledger DOT-A: writer.jsonl unreadable", table)
@@ -949,7 +963,7 @@ class TestDaemonHealthStartChurnAndLargeRoster(unittest.TestCase):
             )
             nonce = dm.new_nonce()
             script = dm.daemon_health_script([data_dir], 65536, 10, 30, nonce)
-            sh_check = subprocess.run(["/bin/sh", "-n"], input=script, text=True, capture_output=True)
+            sh_check = subprocess.run([dm._local_shell(), "-n"], input=script, text=True, encoding="utf-8", capture_output=True)
             self.assertEqual(sh_check.returncode, 0, sh_check.stderr)
 
             class LocalOnlyTransport(dm.Transport):
@@ -1415,14 +1429,18 @@ class TestStuckLoopItems(unittest.TestCase):
             Path(base, "loops", "DOT-A", "yomanchi-theme.contract.json").write_text(json.dumps(
                 {"v": 1, "dot": "DOT-A", "track": "yomanchi-theme", "project": "example"}), encoding="utf-8")
             # Run it on the interpreter under test: python3 from PATH would be another interpreter.
-            argv = shlex.split(command)
-            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-            while "=" in argv[0]:
-                key, value = argv.pop(0).split("=", 1)
-                env[key] = value
-            self.assertEqual(argv[:2], ["python3", "dots.py"])
-            run = subprocess.run([sys.executable, "-B"] + argv[1:], cwd=os.path.dirname(os.path.abspath(dm.__file__)),
-                                 env=env, capture_output=True, text=True, timeout=60)
+            if dm.WINDOWS:
+                run = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                                      command + "; exit $LASTEXITCODE"], capture_output=True, text=True, encoding="utf-8", timeout=60)
+            else:
+                argv = shlex.split(command)
+                env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+                while "=" in argv[0]:
+                    key, value = argv.pop(0).split("=", 1)
+                    env[key] = value
+                self.assertEqual(argv[:2], ["python3", "dots.py"])
+                run = subprocess.run([sys.executable, "-B"] + argv[1:], cwd=os.path.dirname(os.path.abspath(dm.__file__)),
+                                     env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("LOOP_ENQUEUED", run.stdout)
             cleared, _ = dm.diff_events(state, self.snap(base))

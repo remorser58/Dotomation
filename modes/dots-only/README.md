@@ -12,6 +12,8 @@
 
 ## 빠른 시작
 
+Windows 10·11에서는 PowerShell 또는 명령 프롬프트에서 `py -B tools/dots.py init --mode dots-only --dot DOT-A --yes`로 시작합니다. 아래 `python3` 예시는 Windows에서 `py`로 바꿔 한 줄로 실행하세요. 로컬 모니터링에는 PATH의 `sh` 또는 Git for Windows가 필요합니다.
+
 1. 저장소를 클론한 뒤 모드를 `dots-only`(또는 `1`)로 초기화합니다:
    ```bash
    python3 tools/dots.py init --mode dots-only --dot DOT-A --yes
@@ -67,7 +69,7 @@ python3 tools/dots.py loop init REM17 authoring --project kice --continuous \
 
 ## 단일 저장소 제로 토큰 파일럿 (`tools/dots_pilot.py`)
 
-Cataly나 개인 AI 토큰 기반 코디네이터 없이 이 저장소만으로 Mode 1 파이프라인 초기화·역할 브리프 생성·감시·깨우기를 자동화할 수 있습니다(`python3` 표준 라이브러리만 사용, 비공개 상태는 `~/.dotomation-pilot` `0700`/`0600`):
+Cataly나 개인 AI 토큰 기반 코디네이터 없이 이 저장소만으로 Mode 1 파이프라인 초기화·역할 브리프 생성·감시·깨우기를 자동화할 수 있습니다(`python3` 표준 라이브러리만 사용, 비공개 상태는 `~/.dotomation-pilot`에 저장하며 Windows에서는 소유자 전용 DACL, macOS·Linux에서는 `0700`/`0600`으로 보호):
 
 ```bash
 # 1) 연구->온톨로지->제작 3트랙(KICE형) 또는 UX->UI->구현 3트랙(REMORSWARM형) 초기화
@@ -81,6 +83,8 @@ python3 tools/dots_pilot.py brief
 python3 tools/dots_pilot.py doctor
 python3 tools/dots_pilot.py once
 
-# 4) 필요 시 소유자가 직접 launchd/systemd 유닛 템플릿 출력 (자동 설치 안 함)
+# 4) 필요 시 소유자가 직접 launchd/systemd 또는 작업 스케줄러 템플릿 출력 (자동 설치 안 함)
 python3 tools/dots_pilot.py render-service --target launchd
+# Windows PowerShell
+py -B tools/dots_pilot.py render-service --target windows
 ```

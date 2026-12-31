@@ -9,7 +9,7 @@ Replaces external LLM-backed coordinator daemons with deterministic local orches
   monitors `dots_monitor` + daemon health (retained terminal sessions, start churn),
   optionally heals an exhausted daemon unit behind an explicit opt-in cooldown guard,
   and dispatches wake/notify actions over pluggable transports (`stdout|command|aside`, `webhook`).
-- Prints launchd/systemd templates (`render-service`) on demand without installing services.
+- Prints launchd/systemd/Task Scheduler templates (`render-service`) on demand without installing services.
 """
 
 import os
@@ -24,7 +24,6 @@ import argparse
 import base64
 import contextlib
 import datetime
-import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -47,7 +46,553 @@ import urllib.parse
 import urllib.request
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.8.0"
+# BEGIN WINDOWS SUPPORT (identical in all four standalone tools)
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    def _windows_support():
+        import ctypes as c
+        from ctypes import wintypes as w
+        import contextlib
+        import functools
+        import msvcrt
+        import os
+        import pathlib
+        import stat
+        import subprocess
+        import sys
+        import types
+        import time
+        import weakref
+
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        security = c.WinDLL("advapi32", use_last_error=True)
+        PTR = c.c_void_p
+        kernel.CreateFileW.restype = kernel.OpenProcess.restype = kernel.CreateJobObjectW.restype = PTR
+        kernel.GetCurrentProcess.restype = kernel.CreateToolhelp32Snapshot.restype = kernel.OpenThread.restype = PTR
+        kernel.LocalFree.argtypes = kernel.CloseHandle.argtypes = [PTR]
+
+
+        def check(result):
+            if not result:
+                raise c.WinError(c.get_last_error())
+            return result
+
+
+        @functools.lru_cache(None)
+        def user_sid(info_class=1):
+            token = PTR()
+            check(security.OpenProcessToken(PTR(kernel.GetCurrentProcess()), 8, c.byref(token)))
+            try:
+                size = w.DWORD()
+                security.GetTokenInformation(token, info_class, None, 0, c.byref(size))
+                info = c.create_string_buffer(size.value)
+                check(security.GetTokenInformation(token, info_class, info, len(info), c.byref(w.DWORD())))
+                return sid_string(PTR.from_buffer(info))
+            finally:
+                kernel.CloseHandle(token)
+
+
+        def sid_string(sid):
+            value = w.LPWSTR()
+            check(security.ConvertSidToStringSidW(sid, c.byref(value)))
+            try:
+                return value.value
+            finally:
+                kernel.LocalFree(value)
+
+
+        def acl_info(path):
+            owner, acl, descriptor = PTR(), PTR(), PTR()
+            error = security.GetNamedSecurityInfoW(os.fspath(path), 1, 5, c.byref(owner), None, c.byref(acl),
+                                                   None, c.byref(descriptor))
+            if error:
+                raise c.WinError(error)
+            try:
+                # An elevated token may assign its default owner group to newly created files.
+                # The sole full-control ACE must still name the user, never that group.
+                if sid_string(owner) not in (user_sid(), user_sid(4)):  # TokenUser, TokenOwner
+                    raise PermissionError(f"owner mismatch: {path}")
+                if not acl or w.WORD.from_address(acl.value + 4).value != 1:
+                    return False
+                ace = PTR()
+                check(security.GetAce(acl, 0, c.byref(ace)))
+                return (c.c_byte.from_address(ace.value).value == 0
+                        and sid_string(PTR(ace.value + 8)) == user_sid()
+                        and w.DWORD.from_address(ace.value + 4).value == 0x1F01FF
+                        and (not os.path.isdir(path) or c.c_byte.from_address(ace.value + 1).value & 3 == 3))
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def is_private(path):
+            try:
+                validate_path(path)
+                return acl_info(path)
+            except OSError:
+                return False
+
+
+        def protect(path):
+            """Install a protected DACL with one full-control ACE for the current user."""
+            validate_path(path)
+            if acl_info(path):
+                return
+            flags = "OICI" if os.path.isdir(path) else ""
+            descriptor, acl = PTR(), PTR()
+            sddl = f"D:P(A;{flags};FA;;;{user_sid()})"
+            check(security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, c.byref(descriptor), None))
+            try:
+                check(security.GetSecurityDescriptorDacl(descriptor, c.byref(w.BOOL()), c.byref(acl), c.byref(w.BOOL())))
+                error = security.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, acl, None)
+                if error:
+                    raise c.WinError(error)
+            finally:
+                kernel.LocalFree(descriptor)
+            if not acl_info(path):
+                raise PermissionError(f"cannot secure {path}")
+
+
+        def validate_path(path):
+            p = pathlib.Path(path).absolute()
+            if len(p.drive) != 2:
+                raise ValueError("expected a local drive")
+            for entry in (*reversed(p.parents), p):
+                if entry.name and reserved_name(entry.name):
+                    raise ValueError(f"invalid Windows path: {entry}")
+                try:
+                    st = os.lstat(entry)
+                except FileNotFoundError:
+                    break
+                if st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise OSError(f"refusing symlink or reparse point: {entry}")
+
+
+        # Directory handles omit FILE_SHARE_DELETE so a traversed directory cannot be renamed.
+        O_DIRECTORY = 1 << 28
+        O_NONBLOCK = 0
+
+
+        def at(path, dir_fd):
+            if dir_fd is None:
+                return os.fspath(path)
+            if not path or reserved_name(path) or any(ch in path for ch in "\\/"):
+                raise ValueError(f"invalid child name: {path}")
+            buf = c.create_unicode_buffer(32768)
+            check(kernel.GetFinalPathNameByHandleW(PTR(msvcrt.get_osfhandle(dir_fd)), buf, len(buf), 0))
+            return os.path.join(buf.value[4:], path)
+
+
+        class SecurityAttributes(c.Structure):
+            _fields_ = [("length", w.DWORD), ("descriptor", PTR), ("inherit", w.BOOL)]
+
+
+        @contextlib.contextmanager
+        def private_attributes(directory=False):
+            sid = user_sid()
+            descriptor = PTR()
+            sddl = f"O:{sid}D:P(A;{'OICI' if directory else ''};FA;;;{sid})"
+            check(security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, c.byref(descriptor), None))
+            try:
+                yield c.byref(SecurityAttributes(c.sizeof(SecurityAttributes), descriptor, False))
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def private_dir(path):
+            validate_path(path)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with private_attributes(directory=True) as attrs:
+                if not kernel.CreateDirectoryW(path, attrs):
+                    if c.get_last_error() != 183 or not os.path.isdir(path):
+                        raise c.WinError(c.get_last_error())
+            protect(path)
+
+
+        def open(path, flags, mode=0o777, *, dir_fd=None):
+            path = at(path, dir_fd)
+            validate_path(path)
+            directory = bool(flags & O_DIRECTORY)
+            private = bool(flags & os.O_CREAT) and mode == 0o600
+            access = 0x80 if directory else 0x80000000  # FILE_READ_ATTRIBUTES or GENERIC_READ
+            if flags & os.O_RDWR:
+                access |= 0x40000000
+            elif flags & os.O_WRONLY:
+                access = 0x40000000
+            creation = (1 if flags & os.O_EXCL else 4) if flags & os.O_CREAT else 3
+            attributes = 0x00200000 | (0x02000000 if directory else 0)  # OPEN_REPARSE_POINT, BACKUP_SEMANTICS
+            with (private_attributes() if private else contextlib.nullcontext()) as attrs:
+                handle = kernel.CreateFileW(path, access, 3, attrs, creation, attributes, None)
+                if handle == PTR(-1).value:
+                    raise c.WinError(c.get_last_error())
+            try:
+                tag = (w.DWORD * 2)()
+                check(kernel.GetFileInformationByHandleEx(PTR(handle), 9, tag, c.sizeof(tag)))
+                if tag[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise OSError(f"refusing reparse point: {path}")
+                if directory != bool(tag[0] & stat.FILE_ATTRIBUTE_DIRECTORY):
+                    raise OSError(f"wrong file type: {path}")
+                fd = msvcrt.open_osfhandle(handle, os.O_BINARY | (flags & (os.O_RDWR | os.O_WRONLY | os.O_APPEND)))
+            except BaseException:
+                kernel.CloseHandle(handle)
+                raise
+            try:
+                held = os.fstat(fd)
+                if not os.path.samestat(held, os.lstat(path)):
+                    raise OSError(f"file changed during open: {path}")
+                if not directory and flags & (os.O_RDWR | os.O_WRONLY):
+                    if held.st_nlink != 1:
+                        raise OSError(f"refusing hardlink: {path}")
+                    if private:
+                        protect(path)
+                    elif flags & os.O_CREAT:
+                        acl_info(path)  # Also reject an append to a file owned by another user.
+                return fd
+            except BaseException:
+                os.close(fd)
+                raise
+
+
+        def lstat(path, *, dir_fd=None):
+            target = at(path, dir_fd)
+            validate_path(target)
+            return os.lstat(target)
+
+
+        def mkdir(path, mode, *, dir_fd):
+            os.mkdir(at(path, dir_fd), mode)
+
+
+        def unlink(path, *, dir_fd):
+            os.unlink(at(path, dir_fd))
+
+
+        def replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+            src, dst = at(src, src_dir_fd), at(dst, dst_dir_fd)
+            validate_path(src)
+            validate_path(dst)
+            for attempt in range(10):
+                try:
+                    return os.replace(src, dst)
+                except PermissionError as exc:
+                    if exc.winerror not in (5, 32) or attempt == 9:
+                        raise
+                    time.sleep(0.01)
+
+
+        LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+
+
+        def flock(file, operation):
+            fd = file if isinstance(file, int) else file.fileno()
+            handle = PTR(msvcrt.get_osfhandle(fd))
+            # Reserve a byte beyond EOF. Windows locks would otherwise block ordinary readers.
+            class Overlapped(c.Structure):
+                _fields_ = [("internal", PTR), ("high", PTR), ("offset", w.DWORD),
+                            ("offset_high", w.DWORD), ("event", PTR)]
+
+            overlapped = c.byref(Overlapped(offset_high=1 << 28))
+            if operation == LOCK_UN:
+                check(kernel.UnlockFileEx(handle, 0, 1, 0, overlapped))
+            elif not kernel.LockFileEx(handle, 3, 0, 1, 0, overlapped):
+                if c.get_last_error() == 33:
+                    raise BlockingIOError("file busy")
+                raise c.WinError(c.get_last_error())
+
+
+        def pid_alive(pid):
+            if not 0 < pid <= 0xffffffff:
+                return False
+            handle = kernel.OpenProcess(0x100000, False, pid)
+            if not handle:
+                return c.get_last_error() == 5
+            try:
+                return kernel.WaitForSingleObject(PTR(handle), 0) == 258
+            finally:
+                kernel.CloseHandle(handle)
+
+
+        def probe_pid(pid):
+            if not pid_alive(pid):
+                raise ProcessLookupError(pid)
+
+
+        class JobLimits(c.Structure):
+            _fields_ = [("process_time", c.c_longlong), ("job_time", c.c_longlong), ("flags", w.DWORD),
+                        ("min_ws", c.c_size_t), ("max_ws", c.c_size_t), ("active", w.DWORD),
+                        ("affinity", c.c_size_t), ("priority", w.DWORD), ("scheduling", w.DWORD),
+                        ("io_counters", c.c_ulonglong * 6), ("memory_limits", c.c_size_t * 4)]
+
+
+        def resume_child(pid):
+            # Popen closes the initial thread handle. A suspended process has only its initial thread.
+            class ThreadEntry(c.Structure):
+                _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("tid", w.DWORD), ("pid", w.DWORD),
+                            ("priority", w.LONG), ("delta", w.LONG), ("flags", w.DWORD)]
+
+            snapshot = PTR(kernel.CreateToolhelp32Snapshot(4, 0))
+            if snapshot.value == PTR(-1).value:
+                raise c.WinError(c.get_last_error())
+            try:
+                entry = ThreadEntry(c.sizeof(ThreadEntry))
+                check(kernel.Thread32First(snapshot, c.byref(entry)))
+                while entry.pid != pid:
+                    check(kernel.Thread32Next(snapshot, c.byref(entry)))
+                thread = PTR(check(kernel.OpenThread(2, False, entry.tid)))
+                try:
+                    if kernel.ResumeThread(thread) == -1:
+                        raise c.WinError(c.get_last_error())
+                finally:
+                    kernel.CloseHandle(thread)
+            finally:
+                kernel.CloseHandle(snapshot)
+
+
+        class GroupProcess(subprocess.Popen):
+            """Assign the suspended child to a kill-on-close job before it can spawn descendants."""
+            def __init__(self, *args, **kwargs):
+                self.job = PTR(check(kernel.CreateJobObjectW(None, None)))
+                self._close_job = weakref.finalize(self, kernel.CloseHandle, self.job)
+                limits = JobLimits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                check(kernel.SetInformationJobObject(self.job, 9, c.byref(limits), c.sizeof(limits)))
+                super().__init__(*args, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | 4, **kwargs)
+                try:
+                    check(kernel.AssignProcessToJobObject(self.job, PTR(int(self._handle))))
+                    resume_child(self.pid)
+                except BaseException:
+                    self.kill()
+                    self.wait()
+                    raise
+
+            def kill_tree(self):
+                if self._close_job.alive:
+                    check(kernel.TerminateJobObject(self.job, 1))
+
+            def close_tree(self):
+                self._close_job()
+
+
+        def run_locked(args, *, pass_fds, env, **kwargs):
+            with contextlib.ExitStack() as stack:
+                if pass_fds:
+                    handle = msvcrt.get_osfhandle(pass_fds[-1])
+                    os.set_handle_inheritable(handle, True)
+                    stack.callback(os.set_handle_inheritable, handle, False)
+                    env["DOTS_RULES_LOCK_FD"] = str(handle)
+                    kwargs["startupinfo"] = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+                return subprocess.run(args, env=env, **kwargs)
+
+
+        @functools.lru_cache(None)
+        def inherited_fd(handle):
+            return msvcrt.open_osfhandle(handle, os.O_RDWR)
+
+
+        def process_table():
+            class Entry(c.Structure):
+                _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD), ("heap", PTR),
+                            ("module", w.DWORD), ("threads", w.DWORD), ("parent", w.DWORD),
+                            ("priority", w.LONG), ("flags", w.DWORD), ("name", w.WCHAR * 260)]
+
+            snapshot = PTR(kernel.CreateToolhelp32Snapshot(2, 0))
+            if snapshot.value == PTR(-1).value:
+                raise c.WinError(c.get_last_error())
+            try:
+                entry = Entry(c.sizeof(Entry))
+                check(kernel.Process32FirstW(snapshot, c.byref(entry)))
+                children = {}
+                seen = set()
+                while True:
+                    seen.add(entry.pid)
+                    name = entry.name.removesuffix(".exe")
+                    children.setdefault(entry.parent, []).append((entry.pid, name))
+                    if not kernel.Process32NextW(snapshot, c.byref(entry)):
+                        if c.get_last_error() != 18:
+                            raise c.WinError(c.get_last_error())
+                        return children, seen
+            finally:
+                kernel.CloseHandle(snapshot)
+
+
+        def process_birth(pid):
+            handle = PTR(check(kernel.OpenProcess(0x1000, False, pid)))
+            try:
+                times = [c.c_ulonglong() for _ in range(4)]
+                check(kernel.GetProcessTimes(handle, *(c.byref(t) for t in times)))
+                return times[0].value
+            finally:
+                kernel.CloseHandle(handle)
+
+
+        def split_command(command):
+            count = c.c_int()
+            parse = c.windll.shell32.CommandLineToArgvW
+            parse.restype = c.POINTER(w.LPWSTR)
+            argv = check(parse(command, c.byref(count)))
+            try:
+                return argv[:count.value]
+            finally:
+                kernel.LocalFree(argv)
+
+
+        def interruptible(call):
+            """Service console signals on the CLI thread while Winsock blocks in a long poll."""
+            from concurrent.futures import Future
+            import threading
+
+            def invoke(*args, **kwargs):
+                future = Future()
+
+                def run():
+                    try:
+                        future.set_result(call(*args, **kwargs))
+                    except BaseException as exc:
+                        future.set_exception(exc)
+
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                while thread.is_alive():
+                    thread.join(0.1)
+                return future.result()
+
+            return invoke
+
+
+        def rules_lock(path, timeout):
+            """One open file description, shared only via an inherited duplicate handle."""
+            validate_path(path)
+            deadline = time.monotonic() + timeout
+            waited = False
+            while True:
+                handle = kernel.CreateFileW(path, 0xC0000000, 0, None, 4, 0x00200000, None)
+                if handle != PTR(-1).value:
+                    fd = msvcrt.open_osfhandle(handle, os.O_RDWR)
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                        os.close(fd)
+                        raise OSError("unsafe dot-rules lock")
+                    return fd
+                if c.get_last_error() != 32 or time.monotonic() >= deadline:
+                    raise c.WinError(c.get_last_error())
+                if not waited:
+                    print(f"LOCK_WAIT {path}: another dot-rules run or init holds it", file=sys.stderr, flush=True)
+                    waited = True
+                time.sleep(0.05)
+
+
+        def inherited_rules_lock(handle, path):
+            buf = c.create_unicode_buffer(32768)
+            check(kernel.GetFinalPathNameByHandleW(PTR(handle), buf, len(buf), 0))
+            if os.path.normcase(buf.value[4:]) != os.path.normcase(os.path.realpath(path)):
+                raise OSError("inherited lock path mismatch")
+            # FileAccessInformation distinguishes a shared attributes-only handle from the writer.
+            access = w.DWORD()
+            status = (PTR * 2)()
+            result = c.WinDLL("ntdll").NtQueryInformationFile(PTR(handle), c.byref(status), c.byref(access), 4, 8)
+            if result != 0 or access.value & 3 != 3:
+                raise OSError("inherited lock requires file read and write access")
+            return inherited_fd(handle)
+
+
+        def copy_acl(source, destination):
+            acl, descriptor = PTR(), PTR()
+            error = security.GetNamedSecurityInfoW(os.fspath(source), 1, 4, None, None, c.byref(acl), None, c.byref(descriptor))
+            if error:
+                raise c.WinError(error)
+            try:
+                if not acl:
+                    raise PermissionError("missing file DACL")
+                error = security.SetNamedSecurityInfoW(os.fspath(destination), 1, 0x80000004, None, None, acl, None)
+                if error:
+                    raise c.WinError(error)
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def check_hook_parent(path, *, ancestor=False):
+            # Windows volume roots can belong to TrustedInstaller.
+            trusted = {user_sid(), "S-1-5-18", "S-1-5-32-544"}
+            sid, domain = c.create_string_buffer(68), c.create_unicode_buffer(256)
+            if security.LookupAccountNameW(None, r"NT SERVICE\TrustedInstaller", sid, c.byref(w.DWORD(len(sid))),
+                                           domain, c.byref(w.DWORD(len(domain))), c.byref(w.DWORD())):
+                trusted.add(sid_string(sid))
+            # Ancestors can allow sibling creation but must not allow path replacement.
+            unsafe = 0x500D0040 if ancestor else 0x500D0156
+            owner, acl, descriptor = PTR(), PTR(), PTR()
+            error = security.GetNamedSecurityInfoW(path, 1, 5, c.byref(owner), None, c.byref(acl), None, c.byref(descriptor))
+            if error:
+                raise c.WinError(error)
+            try:
+                if not acl or sid_string(owner) not in trusted:
+                    raise PermissionError("untrusted hook folder owner or DACL")
+                for index in range(w.WORD.from_address(acl.value + 4).value):
+                    ace = PTR()
+                    check(security.GetAce(acl, index, c.byref(ace)))
+                    kind = c.c_byte.from_address(ace.value).value
+                    if kind == 1 or c.c_byte.from_address(ace.value + 1).value & 8:  # deny or inherit-only
+                        continue
+                    if kind != 0 or (w.DWORD.from_address(ace.value + 4).value & unsafe
+                                     and sid_string(PTR(ace.value + 8)) not in trusted | {"S-1-3-4"}):
+                        raise PermissionError(f"untrusted write access to hook folder {path}")
+            finally:
+                kernel.LocalFree(descriptor)
+
+
+        def reserved_name(name):
+            if name.endswith((" ", ".")) or any(ord(ch) < 32 or ch in ':*?"<>|' for ch in name):
+                return True
+            if hasattr(os.path, "isreserved"):
+                return os.path.isreserved(name)
+            return name.endswith((" ", ".")) or pathlib.PureWindowsPath(name).is_reserved()
+
+
+        def powershell_quote(value):
+            value = os.fspath(value)
+            # Windows PowerShell treats smart quotes as delimiters too. Keep control characters on one line.
+            if any(ord(ch) < 32 or ch in '"‘’‚‛' for ch in value):
+                import base64
+                data = base64.b64encode(value.encode()).decode("ascii")
+                return f"([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{data}')))"
+            return "'" + value.replace("'", "''") + "'"
+
+        return types.SimpleNamespace(**locals())
+
+    fs = fcntl = _windows_support()
+    if __name__ == "__main__":
+        for _stream in (sys.stdin, sys.stdout, sys.stderr):
+            if _stream is not None:
+                _stream.reconfigure(encoding="utf-8", newline=None if _stream is sys.stdin else "\n")
+else:
+    import fcntl
+    fs = os
+# END WINDOWS SUPPORT
+
+
+def _shell_quote(value):
+    return fs.powershell_quote(value) if WINDOWS else shlex.quote(value)
+
+
+def _python_command(script):
+    if WINDOWS:
+        return f"& {_shell_quote(sys.executable)} -B {_shell_quote(script)}"
+    return f"python3 {shlex.quote(script)}"
+
+
+def _is_link(path):
+    if WINDOWS:
+        try:
+            return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        except FileNotFoundError:
+            return False
+    return os.path.islink(path)
+
+
+def _ops_env(base):
+    if WINDOWS:
+        return f"$env:DOTS_OPS_BASE={_shell_quote(base)}; "
+    return f"DOTS_OPS_BASE={_shell_quote(base)} "
+
+
+VERSION = "1.8.1"
 DOTOMATION_REPO_URL = "https://github.com/remorser58/Dotomation"
 DEFAULT_IDLE_MAX_AGE_MIN = 1440
 WGPT_MAX_INSTRUCTIONS_CHARS = 3800
@@ -340,6 +885,8 @@ def _die(msg, code=2):
 def _validate_token(label, value):
     if not isinstance(value, str) or not TOKEN_RE.fullmatch(value):
         _die(f"{label} must match {TOKEN_RE.pattern} (got {value!r})")
+    if WINDOWS and label != "job" and fs.reserved_name(value):
+        _die(f"invalid Windows {label} filename: {value!r}")
     return value
 
 
@@ -357,7 +904,7 @@ def _check_no_symlink_under(base, path):
         if not part or part == ".":
             continue
         cur = os.path.join(cur, part)
-        if os.path.islink(cur):
+        if _is_link(cur):
             raise OSError(f"symlink not allowed in private path: {cur}")
 
 
@@ -368,8 +915,11 @@ def _resolve_safe_pilot_path(path, label="pilot directory"):
     euid = os.geteuid() if hasattr(os, "geteuid") else None
     parent = os.path.dirname(expanded)
     leaf = os.path.basename(expanded)
-    if os.path.islink(expanded):
+    if _is_link(expanded):
         _die(f"{label} must not be a symlink: {expanded}")
+    if WINDOWS:
+        fs.validate_path(expanded)
+        return expanded
     if parent:
         cur = os.path.sep if os.path.isabs(parent) else "."
         for part in parent.split(os.path.sep):
@@ -399,31 +949,34 @@ def _resolve_safe_pilot_path(path, label="pilot directory"):
             if (st_chk.st_mode & 0o002) and not (st_chk.st_mode & stat.S_ISVTX):
                 _die(f"refusing unsticky world-writable {label} parent: {cur}")
         resolved = os.path.realpath(expanded)
-        if os.path.islink(resolved):
+        if _is_link(resolved):
             _die(f"{label} must not be a symlink: {resolved}")
     else:
         resolved = expanded
     if any(ch in resolved for ch in ("\n", "\r", "\x00")):
         _die(f"{label} must not contain newlines or NUL bytes")
-    if os.path.islink(resolved):
+    if _is_link(resolved):
         _die(f"{label} must not be a symlink: {resolved}")
     return resolved
 
 
 def _ensure_private_dir(path, label="pilot directory"):
     apath = _resolve_safe_pilot_path(path, label=label)
+    if WINDOWS:
+        fs.private_dir(apath)
+        return apath
     os.makedirs(apath, mode=0o700, exist_ok=True)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_dir = getattr(fs, "O_DIRECTORY", 0)
     try:
-        dfd = os.open(apath, os.O_RDONLY | o_dir | nofollow | os.O_NONBLOCK)
+        dfd = fs.open(apath, os.O_RDONLY | o_dir | nofollow | fs.O_NONBLOCK)
     except OSError as exc:
         _die(f"unsafe pilot directory {apath}: {exc}")
     try:
         st = os.fstat(dfd)
         if not stat.S_ISDIR(st.st_mode):
             _die(f"pilot path is not a directory: {apath}")
-        if st.st_uid != os.geteuid():
+        if (not WINDOWS and st.st_uid != os.geteuid()):
             _die(f"pilot directory uid mismatch: {apath}")
         os.fchmod(dfd, 0o700)
     finally:
@@ -435,16 +988,16 @@ def _ensure_private_dir(path, label="pilot directory"):
 def _read_private_bytes(path, base, max_bytes=MAX_JSON_BYTES, require_strict_mode=True):
     _check_no_symlink_under(base, path)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, os.O_RDONLY | nofollow | os.O_NONBLOCK)
+    fd = fs.open(path, os.O_RDONLY | nofollow | fs.O_NONBLOCK)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError("not a regular file")
         if st.st_nlink > 1:
             raise OSError("hardlinked file rejected")
-        if st.st_uid != os.geteuid():
+        if (not WINDOWS and st.st_uid != os.geteuid()):
             raise OSError("file uid mismatch")
-        if require_strict_mode and (st.st_mode & 0o077) != 0:
+        if require_strict_mode and (not fs.is_private(path) if WINDOWS else (st.st_mode & 0o077) != 0):
             raise OSError("file permissions too permissive (expected 0600)")
         chunks = []
         total = 0
@@ -483,10 +1036,10 @@ def _write_private_atomic(path, text_data, base):
     os.makedirs(parent, mode=0o700, exist_ok=True)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     tmp = os.path.join(parent, f".{os.path.basename(path)}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+    fd = fs.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+        if not stat.S_ISREG(st.st_mode) or (not WINDOWS and st.st_uid != os.geteuid()):
             raise OSError("unsafe temporary file")
         data = text_data.encode("utf-8")
         view = memoryview(data)
@@ -504,11 +1057,11 @@ def _write_private_atomic(path, text_data, base):
             os.unlink(tmp)
         raise
     os.close(fd)
-    if os.path.islink(path):
+    if _is_link(path):
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise OSError(f"target is a symlink: {path}")
-    os.replace(tmp, path)
+    fs.replace(tmp, path)
     os.chmod(path, 0o600)
 
 
@@ -517,12 +1070,12 @@ def _append_private_jsonl(path, obj, base):
     _check_no_symlink_under(base, path)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | nofollow, 0o600)
+    fd = fs.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | nofollow, 0o600)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or st.st_uid != os.geteuid():
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or (not WINDOWS and st.st_uid != os.geteuid()):
             raise OSError("unsafe jsonl log file")
-        if (st.st_mode & 0o077) != 0:
+        if not WINDOWS and (st.st_mode & 0o077) != 0:
             os.fchmod(fd, 0o600)
         os.write(fd, line)
     finally:
@@ -539,14 +1092,15 @@ def _pilot_lock(pilot_dir):
     err_msg = None
     try:
         _check_no_symlink_under(pilot_dir, lock_path)
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | nofollow | os.O_NONBLOCK, 0o600)
+        fd = fs.open(lock_path, os.O_RDWR | os.O_CREAT | nofollow | fs.O_NONBLOCK, 0o600)
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or st.st_uid != os.geteuid():
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or (not WINDOWS and st.st_uid != os.geteuid()):
             err_msg = "unsafe lock file"
             os.close(fd)
             fd = None
         else:
-            os.fchmod(fd, 0o600)
+            if not WINDOWS:
+                os.fchmod(fd, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
@@ -589,10 +1143,10 @@ def _fstat_regular_fd(fd, apath, max_bytes=4 * 1024 * 1024):
 
 def _safe_read_regular_bytes(path, max_bytes=4 * 1024 * 1024):
     apath = os.path.abspath(os.path.expanduser(path))
-    if os.path.islink(apath):
+    if _is_link(apath):
         raise OSError(f"refusing symlink: {apath}")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(apath, os.O_RDONLY | nofollow | os.O_NONBLOCK)
+    fd = fs.open(apath, os.O_RDONLY | nofollow | fs.O_NONBLOCK)
     try:
         return _fstat_regular_fd(fd, apath, max_bytes=max_bytes), apath
     finally:
@@ -628,7 +1182,7 @@ def _check_safe_filesystem_path(raw_path, label="path"):
     if not isinstance(raw_path, str) or not raw_path.strip() or any(c in raw_path for c in ("\n", "\r", "\x00")):
         _die(f"{label} must be a single-line non-empty path")
     apath = os.path.abspath(os.path.expanduser(raw_path.strip()))
-    if os.path.islink(apath):
+    if _is_link(apath):
         _die(f"{label} must not be a symlink: {apath}")
     return apath
 
@@ -649,12 +1203,12 @@ def _atomic_replace_owned_file(path, text_data, preserve_mode=True, create_backu
     abs_path = _check_safe_filesystem_path(path, "target file")
     parent = os.path.dirname(abs_path)
     base_name = os.path.basename(abs_path)
-    if os.path.islink(parent):
+    if _is_link(parent):
         raise OSError(f"parent directory must not be a symlink: {parent}")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_dir = getattr(fs, "O_DIRECTORY", 0)
     o_nb = getattr(os, "O_NONBLOCK", 0)
-    dir_fd = os.open(parent, os.O_RDONLY | o_dir | nofollow | o_nb)
+    dir_fd = fs.open(parent, os.O_RDONLY | o_dir | nofollow | o_nb)
     backup_path = None
     try:
         st_p = os.fstat(dir_fd)
@@ -662,14 +1216,14 @@ def _atomic_replace_owned_file(path, text_data, preserve_mode=True, create_backu
             raise OSError(f"{parent} is not a directory")
         if hasattr(os, "geteuid") and st_p.st_uid != os.geteuid():
             raise OSError(f"{parent} uid mismatch")
-        st_cur = os.lstat(base_name, dir_fd=dir_fd)
+        st_cur = fs.lstat(base_name, dir_fd=dir_fd)
         if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISREG(st_cur.st_mode) or st_cur.st_nlink != 1:
             raise OSError(f"{abs_path} must be a regular unlinked file")
         if hasattr(os, "geteuid") and st_cur.st_uid != os.geteuid():
             raise OSError(f"{abs_path} uid mismatch")
-        mode = stat.S_IMODE(st_cur.st_mode) if preserve_mode else 0o600
+        mode = stat.S_IMODE(st_cur.st_mode) if preserve_mode and not WINDOWS else 0o600
         if create_backup:
-            rfd = os.open(base_name, os.O_RDONLY | nofollow | o_nb, dir_fd=dir_fd)
+            rfd = fs.open(base_name, os.O_RDONLY | nofollow | o_nb, dir_fd=dir_fd)
             try:
                 old_bytes = _fstat_regular_fd(rfd, abs_path, max_bytes=MAX_JSON_BYTES)
             finally:
@@ -679,12 +1233,13 @@ def _atomic_replace_owned_file(path, text_data, preserve_mode=True, create_backu
             bak_name = f"{base_name}.bak-dotomation-{ts}"
             if os.path.lexists(os.path.join(parent, bak_name)):
                 bak_name = f"{bak_name}-{secrets.token_hex(3)}"
-            bfd = os.open(bak_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | o_nb, mode, dir_fd=dir_fd)
+            bfd = fs.open(bak_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | o_nb, mode, dir_fd=dir_fd)
             opened_b = False
             try:
                 with os.fdopen(bfd, "wb") as bfh:
                     opened_b = True
-                    os.fchmod(bfh.fileno(), mode)
+                    if not WINDOWS:
+                        os.fchmod(bfh.fileno(), mode)
                     bfh.write(old_bytes)
                     bfh.flush()
                     os.fsync(bfh.fileno())
@@ -696,27 +1251,28 @@ def _atomic_replace_owned_file(path, text_data, preserve_mode=True, create_backu
             backup_path = os.path.join(parent, bak_name)
 
         tmp_name = f".{base_name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
-        tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | o_nb, mode, dir_fd=dir_fd)
+        tfd = fs.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | o_nb, mode, dir_fd=dir_fd)
         opened_t = False
         try:
             with os.fdopen(tfd, "w", encoding="utf-8") as tfh:
                 opened_t = True
-                os.fchmod(tfh.fileno(), mode)
+                if not WINDOWS:
+                    os.fchmod(tfh.fileno(), mode)
                 tfh.write(text_data)
                 tfh.flush()
                 os.fsync(tfh.fileno())
-            st_chk = os.lstat(base_name, dir_fd=dir_fd)
+            st_chk = fs.lstat(base_name, dir_fd=dir_fd)
             if stat.S_ISLNK(st_chk.st_mode) or not stat.S_ISREG(st_chk.st_mode) or st_chk.st_nlink != 1:
                 raise OSError(f"{abs_path} changed during write")
             if hasattr(os, "geteuid") and st_chk.st_uid != os.geteuid():
                 raise OSError(f"{abs_path} uid mismatch")
-            os.replace(tmp_name, base_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            fs.replace(tmp_name, base_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
             if not opened_t:
                 with contextlib.suppress(OSError):
                     os.close(tfd)
             with contextlib.suppress(OSError):
-                os.unlink(tmp_name, dir_fd=dir_fd)
+                fs.unlink(tmp_name, dir_fd=dir_fd)
             raise
     finally:
         with contextlib.suppress(OSError):
@@ -1226,6 +1782,13 @@ def _notify_once(cfg, ledger, key, title, body_text, cooldown_min, current=None)
     return ok_n
 
 
+def _python_argv(args):
+    if WINDOWS:
+        return _python_command(args[1]) + " " + " ".join(
+            arg if re.fullmatch(r"[-a-zA-Z0-9_.]+", arg) else _shell_quote(arg) for arg in args[2:])
+    return shlex.join(args)
+
+
 def _repin_action(cfg, pilot_dir, path):
     """The one action that clears a pin mismatch: the owner checks the changed file, then re-pins with the
     config this pilot already has (init --force without --config would reset chat, notify and heal)."""
@@ -1234,7 +1797,7 @@ def _repin_action(cfg, pilot_dir, path):
     for flag, key in (("--dots-py", "dots_py"), ("--dots-monitor-py", "dots_monitor_py")):
         if isinstance(cfg.get(key), str) and cfg[key]:
             cmd += [flag, cfg[key]]
-    return f"check that {path} is a release you trust, then re-pin: {shlex.join(cmd)}"
+    return f"check that {path} is a release you trust, then re-pin: {_python_argv(cmd)}"
 
 
 def _verify_dots_pin(cfg):
@@ -1294,7 +1857,7 @@ def _run_dots(dots_py, ops_base, args, check=False, env_extra=None, expected_sha
                 raise RuntimeError(msg)
             return subprocess.CompletedProcess([dots_py] + list(args), 2, "", f"dots_pilot: {msg}\n")
         apath = os.path.abspath(os.path.expanduser(dots_py))
-        if os.path.islink(apath):
+        if _is_link(apath):
             msg = f"refusing symlink: {apath}"
             if check:
                 raise RuntimeError(msg)
@@ -1302,7 +1865,7 @@ def _run_dots(dots_py, ops_base, args, check=False, env_extra=None, expected_sha
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         fd = None
         try:
-            fd = os.open(apath, os.O_RDONLY | nofollow | os.O_NONBLOCK)
+            fd = fs.open(apath, os.O_RDONLY | nofollow | fs.O_NONBLOCK)
             raw = _fstat_regular_fd(fd, apath)
             actual = hashlib.sha256(raw).hexdigest()
             if actual != expected_sha256:
@@ -1317,7 +1880,7 @@ def _run_dots(dots_py, ops_base, args, check=False, env_extra=None, expected_sha
             return subprocess.CompletedProcess([apath] + list(args), 2, "", f"dots_pilot: {exc}\n")
         runner = (
             "import hashlib, os, sys\n"
-            "fd = int(sys.argv[1])\n"
+            "fd = os.open(sys.argv[2], os.O_RDONLY | os.O_BINARY) if os.name == 'nt' else int(sys.argv[1])\n"
             "apath = sys.argv[2]\n"
             "exp = sys.argv[3]\n"
             "chunks = []\n"
@@ -1336,16 +1899,16 @@ def _run_dots(dots_py, ops_base, args, check=False, env_extra=None, expected_sha
         )
         cmd = [sys.executable, "-I", "-B", "-c", runner, str(fd), apath, expected_sha256] + list(args)
         try:
-            proc = subprocess.run(
-                cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
-                pass_fds=(fd,) + extra_fds
+            proc = (fs.run_locked if WINDOWS else subprocess.run)(
+                cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8" if WINDOWS else None, timeout=timeout,
+                pass_fds=extra_fds if WINDOWS else (fd,) + extra_fds
             )
         finally:
             with contextlib.suppress(OSError):
                 os.close(fd)
     else:
         cmd = [sys.executable, dots_py] + list(args)
-        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+        proc = (fs.run_locked if WINDOWS else subprocess.run)(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8" if WINDOWS else None, timeout=timeout,
                               pass_fds=extra_fds)
     if check and proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")
@@ -1451,6 +2014,8 @@ def _perform_daemon_heal(cfg, ledger, pilot_dir):
         label = dh.get("unit_label")
         if not isinstance(label, str) or not UNIT_LABEL_RE.fullmatch(label):
             return False, "invalid_or_missing_unit_label"
+        if WINDOWS:
+            return False, "heal_cmd_required_on_windows"
         argv = ["launchctl", "kickstart", "-k", f"gui/{os.geteuid()}/{label}"]
 
     ledger["last_heal_at"] = _now_iso()
@@ -1492,7 +2057,7 @@ def _wgpt_runtime(data_dir):
             or not isinstance(doc.get("installation_id"), str):
         return None
     try:
-        os.kill(doc["pid"], 0)
+        fs.probe_pid(doc["pid"]) if WINDOWS else os.kill(doc["pid"], 0)
     except ProcessLookupError:
         return None
     except PermissionError:
@@ -1509,6 +2074,8 @@ def _wgpt_cli_argv(cfg, rt):
     on_path = shutil.which("wgpt")
     if on_path:
         return [on_path]
+    if WINDOWS:
+        return None
     try:
         with open(f"/proc/{rt['pid']}/cmdline", "rb") as fh:
             argv = [part.decode("utf-8", "replace") for part in fh.read().split(b"\0") if part]
@@ -1533,7 +2100,7 @@ def _wgpt_terminal(cfg, data_dir, rt, action):
     with contextlib.ExitStack() as stack:
         target_dir = data_dir
         sock = rt["socket_path"]
-        if not os.path.exists(os.path.dirname(sock)):
+        if not WINDOWS and not os.path.exists(os.path.dirname(sock)):
             # A systemd unit with PrivateTmp=true keeps its socket in the unit's own /tmp. Reach it through the
             # daemon's mount namespace: the CLI reads only runtime.json from --data-dir, so give it a private
             # copy that names the same socket by its /proc/<pid>/root path.
@@ -1541,13 +2108,13 @@ def _wgpt_terminal(cfg, data_dir, rt, action):
             if not os.path.exists(ns_sock):
                 return None, "control socket unreachable"
             target_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="wgpt-ns-"))
-            fd = os.open(os.path.join(target_dir, "runtime.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = fs.open(os.path.join(target_dir, "runtime.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump({**rt, "socket_path": ns_sock}, fh)
         try:
             proc = subprocess.run(
                 cli + ["terminal", action, "--data-dir", target_dir, "--json"],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MAX_CMD_TIMEOUT,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=MAX_CMD_TIMEOUT,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return None, f"wgpt CLI {exc.__class__.__name__}"
@@ -1570,24 +2137,32 @@ def _wgpt_command_processes(pid):
     """(names, error): the processes under the daemon pid that still run. Only a direct child of the daemon named
     as its tunnel helper is left out, with its subtree; a helper name deeper down is a command like any other.
     Output that does not show the daemon's own row is unreadable, never idle."""
-    try:
-        proc = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "stat=", "-o", "comm="],
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MAX_CMD_TIMEOUT)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return None, f"ps {exc.__class__.__name__}"
-    if proc.returncode != 0:
-        return None, f"ps exit={proc.returncode}"
-    children, own_row = {}, False
-    for line in proc.stdout.splitlines():
-        parts = line.split(None, 3)
-        if len(parts) != 4 or not parts[0].isdigit() or not parts[1].isdigit():
-            continue
-        if int(parts[0]) == pid:
-            own_row = True
-        if not parts[2].startswith("Z"):
-            children.setdefault(int(parts[1]), []).append((int(parts[0]), os.path.basename(parts[3].strip())))
-    if not own_row:
-        return None, f"ps output has no row for daemon pid {pid}"
+    if WINDOWS:
+        try:
+            children, pids = fs.process_table()
+        except OSError as exc:
+            return None, f"process snapshot: {exc}"
+        if pid not in pids:
+            return None, f"no row for daemon pid {pid}"
+    else:
+        try:
+            proc = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "stat=", "-o", "comm="],
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MAX_CMD_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, f"ps {exc.__class__.__name__}"
+        if proc.returncode != 0:
+            return None, f"ps exit={proc.returncode}"
+        children, own_row = {}, False
+        for line in proc.stdout.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) != 4 or not parts[0].isdigit() or not parts[1].isdigit():
+                continue
+            if int(parts[0]) == pid:
+                own_row = True
+            if not parts[2].startswith("Z"):
+                children.setdefault(int(parts[1]), []).append((int(parts[0]), os.path.basename(parts[3].strip())))
+        if not own_row:
+            return None, f"ps output has no row for daemon pid {pid}"
     direct = [(child, name) for child, name in children.get(pid, []) if name not in WGPT_DAEMON_HELPERS]
     names = [_clean_oneline(name) for _, name in direct]
     todo = [child for child, _ in direct]
@@ -1860,7 +2435,7 @@ def _program_problem(argv):
     path = os.path.expanduser(prog) if os.sep in prog else shutil.which(prog)
     if not path or not os.path.exists(path):
         return f"{prog} not found"
-    if not os.path.isfile(path) or not os.access(path, os.X_OK):
+    if not os.path.isfile(path) or not os.access(path, os.X_OK) or (WINDOWS and not path.lower().endswith((".exe", ".com"))):
         return f"{prog} is not executable"
     return None
 
@@ -1924,10 +2499,17 @@ def _dots_json_lock(ops_base):
     `init`: while the pilot holds it, its off decision stays true and no init changes the setting. The first wait
     prints one LOCK_WAIT line on stderr; a wait past DOTS_JSON_LOCK_WAIT_S raises OSError."""
     path = os.path.join(os.path.abspath(ops_base), "dots.json.lock")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    if WINDOWS:
+        fd = fs.rules_lock(path, DOTS_JSON_LOCK_WAIT_S)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+        return
+    fd = fs.open(path, os.O_RDWR | os.O_CREAT | fs.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+        if not stat.S_ISREG(st.st_mode) or (not WINDOWS and st.st_uid != os.geteuid()):
             raise OSError(f"{path} is not a regular file of this user")
         deadline = time.monotonic() + DOTS_JSON_LOCK_WAIT_S
         waited = False
@@ -2314,7 +2896,7 @@ def cmd_sentinel(args):
     if not isinstance(owner_pid, int) or isinstance(owner_pid, bool) or owner_pid <= 0:
         _die("sentinel nonce invalid pid")
     try:
-        os.kill(owner_pid, 0)
+        fs.probe_pid(owner_pid) if WINDOWS else os.kill(owner_pid, 0)
     except ProcessLookupError:
         _die("sentinel owner process not alive")
     except PermissionError:
@@ -2571,7 +3153,7 @@ def _run_once_locked(cfg, pilot_dir):
             title = f"{why} {ev.get('dot')}/{track}"
             line = (f"loop track {track} stopped itself after {blocks if blocks is not None else 'repeated'} consecutive "
                     f"blocks; review its blocked items, then run: "
-                    + f"DOTS_OPS_BASE={shlex.quote(ops_base)} " + shlex.join(["python3", dots_py, "loop", "resume",
+                    + _ops_env(ops_base) + _python_argv(["python3", dots_py, "loop", "resume",
                                                                              str(ev.get("dot")), str(track)]))
         elif why == "LOOP_STATE_UNREADABLE":
             # a held state stops the track until a person repairs it. dots.py names the repair in `loop status`
@@ -2689,7 +3271,7 @@ def cmd_run(args):
         _die("pilot config.json missing; run dots_pilot.py init first")
     interval = _safe_int(args.interval, _safe_int(cfg.get("interval_sec"), 180, 15), 15)
     max_ticks = _safe_int(args.max_ticks, 0, 0)
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGBREAK if WINDOWS else signal.SIGHUP):
         with contextlib.suppress(OSError, ValueError):
             signal.signal(sig, _stop_quiet)
     tick = 0
@@ -2822,12 +3404,12 @@ def cmd_doctor(args):
         pilot_dir = os.path.abspath(os.path.expanduser(args.pilot_dir))
         pilot_dir_safe = False
         pilot_dir_err = f"unsafe path or symlink: {pilot_dir}"
-    if not pilot_dir_safe or not os.path.isdir(pilot_dir) or os.path.islink(pilot_dir):
+    if not pilot_dir_safe or not os.path.isdir(pilot_dir) or _is_link(pilot_dir):
         add_check("pilot_dir", False, pilot_dir_err or f"missing or symlink: {pilot_dir}")
         cfg = None
     else:
         st = os.lstat(pilot_dir)
-        add_check("pilot_dir_perms", st.st_uid == os.geteuid() and (st.st_mode & 0o077) == 0, oct(stat.S_IMODE(st.st_mode)))
+        add_check("pilot_dir_perms", fs.is_private(pilot_dir) if WINDOWS else st.st_uid == os.geteuid() and (st.st_mode & 0o077) == 0, oct(stat.S_IMODE(st.st_mode)))
         cfg_path = os.path.join(pilot_dir, "config.json")
         try:
             cfg = _load_private_json(cfg_path, pilot_dir, require_strict_mode=True)
@@ -2895,7 +3477,7 @@ def cmd_doctor(args):
             add_check("recovery_pin", r_ok, r_detail)
             if rec.get("ledger_dir"):
                 ldir = str(rec["ledger_dir"])
-                add_check("recovery_ledger", os.path.isdir(ldir) and not os.path.islink(ldir), ldir)
+                add_check("recovery_ledger", os.path.isdir(ldir) and not _is_link(ldir), ldir)
             if rec.get("anchor_dir"):
                 adir = str(rec["anchor_dir"])
                 try:
@@ -2904,7 +3486,7 @@ def cmd_doctor(args):
                     indep = os.path.commonpath([real_ops, real_anc]) != real_ops
                 except ValueError:
                     indep = True
-                anc_ok = os.path.isdir(adir) and not os.path.islink(adir) and indep
+                anc_ok = os.path.isdir(adir) and not _is_link(adir) and indep
                 add_check("recovery_anchor", anc_ok, adir if indep else f"inside ops_base: {adir}")
 
         _doctor_host_commands(cfg, add_check)
@@ -2965,9 +3547,10 @@ def cmd_brief(args):
         )
         bundle = json.loads(p_proc.stdout)
         req_ack = bool(cfg.get("require_astra_ack") or t.get("require_astra_ack"))
-        claim_cmd = f"DOTS_OPS_BASE={shlex.quote(ops_base)} python3 {shlex.quote(dots_py)} loop claim {dot} {tname} --agent <agentId>"
+        cli = _ops_env(ops_base) + _python_command(dots_py)
+        claim_cmd = f"{cli} loop claim {dot} {tname} --agent <agentId>"
         ack_cmd = (
-            f"DOTS_OPS_BASE={shlex.quote(ops_base)} python3 {shlex.quote(dots_py)} loop ack {dot} {tname} --agent <agentId> --profile-sha {bundle['sha256']}"
+            f"{cli} loop ack {dot} {tname} --agent <agentId> --profile-sha {bundle['sha256']}"
             if req_ack
             else None
         )
@@ -3017,6 +3600,26 @@ def cmd_render_service(args):
     log_out = os.path.join(pilot_dir, "pilot.stdout.log")
     log_err = os.path.join(pilot_dir, "pilot.stderr.log")
     label = f"com.dotomation.pilot.{re.sub(r'[^A-Za-z0-9._-]+', '-', dot.lower())}"
+
+    if args.target == "windows":
+        arguments = subprocess.list2cmdline(["-B", script, "--pilot-dir", pilot_dir, "run", "--interval", str(interval)])
+        print(
+            '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+            f'  <RegistrationInfo><Description>{xml_escape(label)}</Description></RegistrationInfo>\n'
+            '  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\n'
+            '  <Principals><Principal id="Owner"><LogonType>InteractiveToken</LogonType>'
+            '<RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\n'
+            '  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>'
+            '<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>'
+            '<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>'
+            '<ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>\n'
+            '  <Actions Context="Owner"><Exec>\n'
+            f'    <Command>{xml_escape(py)}</Command>\n'
+            f'    <Arguments>{xml_escape(arguments)}</Arguments>\n'
+            '  </Exec></Actions>\n'
+            '</Task>', flush=True,
+        )
+        return 0
 
     if args.target == "launchd":
         plist = (
@@ -3080,7 +3683,7 @@ def _build_wgpt_instructions(dot=None, project=None, ops_base=None, role="worker
     for the unattended re-apply, which must never write anything but the pinned render."""
     base_text = None
     dots_cand = os.path.abspath(os.path.expanduser(dots_py)) if dots_py else os.path.join(_TOOL_DIR, "dots.py")
-    if os.path.isfile(dots_cand) and not os.path.islink(dots_cand):
+    if os.path.isfile(dots_cand) and not _is_link(dots_cand):
         sha_to_use = expected_sha256
         if not sha_to_use:
             with contextlib.suppress(OSError):
@@ -3178,7 +3781,7 @@ def _wgpt_reapply_instructions(cfg, ledger, pilot_dir, data_dir, dot, cooldown_m
     _wgpt_sync_instructions'."""
     cfg_path = os.path.join(data_dir, "config.json")
     try:
-        if os.path.islink(cfg_path):
+        if _is_link(cfg_path):
             raise OSError(f"{cfg_path} is a symlink")
         doc = _wgpt_read_config(cfg_path)
     except (OSError, ValueError, RecursionError) as exc:
@@ -3196,7 +3799,7 @@ def _wgpt_reapply_instructions(cfg, ledger, pilot_dir, data_dir, dot, cooldown_m
         ok_n, detail = _send_notification(
             cfg, f"INSTRUCTIONS_OWNER_TEXT {dot}",
             f"{cfg_path} holds standing instructions dotomation did not render, so they stay; to use dotomation's, "
-            "run: " + shlex.join(["python3", os.path.abspath(__file__), "--pilot-dir", pilot_dir, "wgpt-instructions",
+            "run: " + _python_argv(["python3", os.path.abspath(__file__), "--pilot-dir", pilot_dir, "wgpt-instructions",
                                   "apply", "--config", cfg_path])
             + f"; to keep yours, set daemon_health.reapply_instructions to false in {os.path.join(pilot_dir, 'config.json')}")
         if ok_n:
@@ -3445,7 +4048,7 @@ def cmd_vm_backup(args):
         anchor_doc = None
         if anchor_abs:
             dot_sub_raw = os.path.join(anchor_abs, dot)
-            if os.path.islink(dot_sub_raw):
+            if _is_link(dot_sub_raw):
                 _die(f"recovery dot anchor dir must not be a symlink: {dot_sub_raw}")
             if os.path.isdir(dot_sub_raw) and os.path.lexists(os.path.join(dot_sub_raw, "anchor.json")):
                 dot_dir = _ensure_private_dir(dot_sub_raw, label="recovery dot anchor dir")
@@ -3532,7 +4135,10 @@ def cmd_vm_backup(args):
                 "verified_utc": anchor_doc["verified_utc"],
                 **jrow,
             }
-            jpath = os.path.join(dot_dir, f"job-{safe_jid}.json")
+            filename_id = safe_jid
+            if WINDOWS and (":" in safe_jid or safe_jid != safe_jid.lower()):
+                filename_id = "%" + hashlib.sha256(safe_jid.encode("ascii")).hexdigest()
+            jpath = os.path.join(dot_dir, f"job-{filename_id}.json")
             _write_private_atomic(jpath, json.dumps(jdoc, ensure_ascii=False, indent=1, sort_keys=True) + "\n", dot_dir)
             job_files.append(jpath)
         res = {
@@ -3577,12 +4183,15 @@ def cmd_vm_backup(args):
     if not isinstance(raw_preview, str) or not re.fullmatch(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}\Z", raw_preview):
         _die(f"--preview-name must match ^[A-Za-z0-9_][A-Za-z0-9_-]{{0,63}}$ (got {raw_preview!r})")
     dest_name = raw_preview
+    verify = (f"Get-FileHash -Algorithm SHA256 -LiteralPath {_shell_quote(script_abs)}" if WINDOWS
+              else f"sha256sum {shlex.quote(script_abs)}")
+    cli = _python_command(script_abs) if WINDOWS else f"python3 -B {shlex.quote(script_abs)}"
     cmds = [
-        f"sha256sum {shlex.quote(script_abs)}  # must equal {sha}",
-        f"python3 -B {shlex.quote(script_abs)} identity  # must equal {store_uuid}",
-        f"python3 -B {shlex.quote(script_abs)} status",
-        f"python3 -B {shlex.quote(script_abs)} anchor {shlex.quote(job_id)} {shlex.quote(rev_arg)} {shlex.quote(raw_head)}",
-        f"python3 -B {shlex.quote(script_abs)} preview {shlex.quote(job_id)} {shlex.quote(rev_arg)} {shlex.quote(att_arg)} {shlex.quote(dest_name)}",
+        f"{verify}  # must equal {sha}",
+        f"{cli} identity  # must equal {store_uuid}",
+        f"{cli} status",
+        f"{cli} anchor {_shell_quote(job_id)} {_shell_quote(rev_arg)} {_shell_quote(raw_head)}",
+        f"{cli} preview {_shell_quote(job_id)} {_shell_quote(rev_arg)} {_shell_quote(att_arg)} {_shell_quote(dest_name)}",
     ]
     res = {
         "v": 1,
@@ -3676,8 +4285,8 @@ def build_parser():
     pdoc = sub.add_parser("doctor", help="validate environment, private permissions, pins, and transports")
     pdoc.add_argument("--json", action="store_true")
 
-    prs = sub.add_parser("render-service", help="print launchd or systemd user template (does not install)")
-    prs.add_argument("--target", required=True, choices=("launchd", "systemd"))
+    prs = sub.add_parser("render-service", help="print launchd, systemd or Task Scheduler user template (does not install)")
+    prs.add_argument("--target", required=True, choices=("launchd", "systemd", "windows"))
     prs.add_argument("--interval", type=int)
 
     pwg = sub.add_parser("wgpt-instructions", help="render, check, or safely apply standing mcp.instructions in wgpt-daemon config.json")
